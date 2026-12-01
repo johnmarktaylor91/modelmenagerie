@@ -419,17 +419,19 @@ def _trial() -> set[str]:
     return set() if given in ("", "all") else set(given.split(","))
 
 
-def due(families: Sequence[str] | None, *, data: DataLayout, tl: str) -> list[str]:
+def due(families: Sequence[str] | None, *, data: DataLayout, tl: str,
+        store: StoreLayout | None = None) -> list[str]:
     """The families to describe: the given ones, else every validated family with a packet and no
     describe record (or one a stronger text has reached or the prompt has outgrown since,
     ``_undescribed``): records that read a text retired since first (they stopped publishing),
     then an abstract trial's families, then those validated at ``tl`` before those validated only
-    at an earlier pin, each oldest packet first; records that only need rewording come last."""
+    at an earlier pin, each oldest packet first; records that only need rewording come last. With a
+    ``store``, a candidate whose saved text is empty never counts as unread (``describe_text.candidates``)."""
 
     valid = _pins(data, tl)
     if families:
         return list(dict.fromkeys(f for f in families if f in valid))
-    todo = [f for f in valid if data.packet(f).is_file() and _undescribed(f, data)]
+    todo = [f for f in valid if data.packet(f).is_file() and _undescribed(f, data, store)]
     trial, redo = _trial(), {f for f in todo if _read_retired(f, data)}
     # A record that is only being reworded keeps publishing meanwhile, so it waits behind every
     # family that has no summary yet.
@@ -450,7 +452,7 @@ def _basis(record: Mapping[str, Any]) -> str | None:
     return "readme" if record.get("by") == "readme-only" else "full"
 
 
-def _undescribed(family: str, data: DataLayout) -> bool:
+def _undescribed(family: str, data: DataLayout, store: StoreLayout | None = None) -> bool:
     """No record yet, or the packet now offers a kind of text stronger than the record's basis
     that the record did not read (the paper pass lands full texts after an abstract-grounded or
     textless record; ``describe_text.RANK``). An old textless record re-opens on any candidate, and
@@ -464,7 +466,7 @@ def _undescribed(family: str, data: DataLayout) -> bool:
     record, packet = _json(path), _json(data.packet(family))
     if _reworded(record):
         return True
-    found = describe_text.candidates(packet, abstracts=abstracts_for(family))
+    found = describe_text.candidates(packet, abstracts=abstracts_for(family), store=store)
     basis = _basis(record)
     if basis is None:
         return bool(found)
@@ -501,7 +503,8 @@ def _read_retired(family: str, data: DataLayout) -> bool:
     return bool(inputs & paper_check.retired_raw(_json(data.packet(family))))
 
 
-def _extend(folder: Path, todo: Sequence[str], count: int, *, data: DataLayout) -> list[str]:
+def _extend(folder: Path, todo: Sequence[str], count: int, *, data: DataLayout,
+            store: StoreLayout | None = None) -> list[str]:
     """Backfill a reserved seat without taking another folder's or lane's families, or one an
     earlier seat of this pass already typed (a staged folder keeps only its text families)."""
 
@@ -509,7 +512,7 @@ def _extend(folder: Path, todo: Sequence[str], count: int, *, data: DataLayout) 
     with _locked():
         held = {f for p in _folders() for f in _json(p / "families.json")}
         held.update(k for lane in live for k in lane.get("keys", []))
-        extra = [f for f in todo if f not in held and _undescribed(f, data)][:count]
+        extra = [f for f in todo if f not in held and _undescribed(f, data, store)][:count]
         _dump(folder / "families.json", _json(folder / "families.json") + extra)
         return extra
 
@@ -540,7 +543,7 @@ def _gather_batch(folder: Path, todo: Sequence[str], *, data: DataLayout,
                 states.append({"id": family, "state": describe_jev.state_of(inputs)})
         if len(batch) >= BATCH or (folder / "trial.json").is_file():
             break
-        pending = _extend(folder, todo, BATCH - len(batch), data=data)
+        pending = _extend(folder, todo, BATCH - len(batch), data=data, store=store)
     return results, batch, states
 
 
@@ -776,7 +779,7 @@ def _fill_seats(todo: Sequence[str], *, data: DataLayout, store: StoreLayout, ro
 
 def _write(families: Sequence[str] | None, *, data: DataLayout, store: StoreLayout, role: str,
            tl: str, write: bool) -> list[dict[str, Any]]:
-    todo = due(families, data=data, tl=tl)
+    todo = due(families, data=data, tl=tl, store=store)
     resolver = _Resolver(data)
     results = [{"family": f, "verdict": "not_validated"} for f in dict.fromkeys(families or ()) if f not in todo]
     swept, held = _sweep(todo, role=role, data=data, store=store, tl=tl,

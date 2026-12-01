@@ -199,16 +199,30 @@ def _abstract(sha: str, title: str, dest: Path, store: StoreLayout) -> Path | No
     return dest
 
 
-def candidates(packet: Mapping[str, Any], *, abstracts: bool = False) -> dict[str, str]:
+def _has_abstract(sha: str, title: str, store: StoreLayout) -> bool:
+    """Whether the saved record holds an abstract for the cited title (what ``_abstract`` saves)."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            return bool(title and _bib_abstract(sha, title, store, Path(tmp)))
+        except Exception:  # noqa: BLE001  (a record the store no longer holds or that does not parse)
+            return False
+
+
+def candidates(packet: Mapping[str, Any], *, abstracts: bool = False,
+               store: StoreLayout | None = None) -> dict[str, str]:
     """Each source describe could read, sid -> kind, from the packet alone (nothing fetched):
     ``full`` (a paper or page text), ``docs`` (a code source's text: a library's documentation at
     the validated version), ``readme`` (a code snapshot, which may hold a README) and, with
     ``abstracts`` and no full text, ``abstract`` (a saved S2 or OpenAlex record). A sid that is
     not a plain file name is left unread, never a path; a retired or held source
-    (``paper_check.retired``) is never read."""
+    (``paper_check.retired``) is never read. With a ``store``, an abstract candidate whose saved
+    record holds no abstract for the cited title (a search listing of other works) is not offered,
+    so a source that yields no text can never keep a record undescribed."""
 
     found: dict[str, str] = {}
     gone = paper_check.retired_raw(packet)
+    title = str((packet.get("citation") or {}).get("title") or "")
     for src in packet.get("sources", []):
         sid, role = src.get("sid", ""), src.get("role")
         if not readable_sid(sid) or sid in gone:
@@ -218,7 +232,8 @@ def candidates(packet: Mapping[str, Any], *, abstracts: bool = False) -> dict[st
         elif role == "code" and (src.get("text") or src.get("blob")):
             found[sid] = "docs" if src.get("text") else "readme"
         elif role == "bib" and abstracts and src.get("api") in ABSTRACT_APIS and src.get("blob"):
-            found[sid] = "abstract"
+            if store is None or _has_abstract(src["blob"], title, store):
+                found[sid] = "abstract"
     if "full" in found.values():
         found = {sid: kind for sid, kind in found.items() if kind != "abstract"}
     return found
@@ -229,7 +244,7 @@ def _texts(packet: Mapping[str, Any], folder: Path, store: StoreLayout, *,
     sources = {s.get("sid"): s for s in packet.get("sources", [])}
     title = (packet.get("citation") or {}).get("title") or ""
     texts: dict[str, Path] = {}
-    for sid, kind in candidates(packet, abstracts=abstracts).items():
+    for sid, kind in candidates(packet, abstracts=abstracts, store=store).items():
         src, dest = sources[sid], folder / "source"
         if kind == "full":
             got = _save_text(src["text"], dest / f"{sid}-{src['role']}.txt", store)
@@ -366,7 +381,7 @@ def gather(family: str, *, data: DataLayout, store: StoreLayout, folder: Path, t
     inputs = Inputs(family, folder, packet, members, texts)
     facts = {
         "family": family, "mode": inputs.mode, "sids": sorted(texts),
-        "considered": sorted(candidates(packet, abstracts=abstracts)),
+        "considered": sorted(candidates(packet, abstracts=abstracts, store=store)),
         "refused_papers": refused,
         "era": _era(packet, members), "institutions": names, "institutions_sid": bib_sid,
         "output": stage3_outputs(members, rows, tl=tl, folder=folder, store=store),

@@ -266,7 +266,10 @@ def _admit(harness: str, role: str, cwd: Path, kind: str = "",
         return ["-u", "FLEET_RUN_CODEX_AUTH"], "chatgpt"
     asked = claude_account(cwd)
     env = {**os.environ, "FLEET_LOOP_OWNER": "1", "CLAUDE_ACCOUNT": asked}
-    picked = _sh([py, str(tools / "lane_admission.py"), "env", "--cwd", str(cwd)], env=env)
+    # One ceiling for the pick and the gate below, so the pick is an account the gate admits.
+    ceiling = str(_claude_ceiling(kind))
+    picked = _sh([py, str(tools / "lane_admission.py"), "env", "--cwd", str(cwd),
+                  "--max-pct", ceiling], env=env)
     updates = dict(line.split("=", 1) for line in picked.stdout.splitlines() if "=" in line)
     account = updates.get("CLAUDE_ACCOUNT")
     if picked.returncode or not account:
@@ -275,7 +278,7 @@ def _admit(harness: str, role: str, cwd: Path, kind: str = "",
     # Unknown quota is a refusal (BUILD-PLAN r3 item 4): the picked account must show known,
     # fresh headroom under the unattended ceiling, whatever the selection step decided.
     known = _sh([py, str(tools / "lane_admission.py"), "gate", account, "--max-pct",
-                 str(_claude_ceiling(kind)), "--require-fresh"], env=env)
+                 ceiling, "--require-fresh"], env=env)
     if known.returncode:
         raise Refused("no_admission", known.stderr.strip()[-300:]
                       or f"{account}: no known fresh quota", role=role, account=account)

@@ -827,3 +827,33 @@ def test_institutions_come_from_the_record_of_the_cited_paper(tmp_path, monkeypa
                           {"sid": "bib-openalex-2", "role": "bib", "api": "openalex", "blob": "b" * 64}]}
     assert describe_text.institutions(packet, tmp_path, None) == (["Tsinghua University"], "bib-openalex-2")
     assert describe_text.institutions({**packet, "citation": None}, tmp_path, None) == ([], None)
+
+
+def test_an_abstract_candidate_with_no_text_never_keeps_a_readme_record_due(tmp_path, world, monkeypatch):
+    """A search listing of other works is an abstract candidate that yields no text (f-premix)."""
+
+    listing = "d" * 64
+
+    def materialize(sha, dest, *, store):
+        if sha not in (S2_SHA, listing):
+            return _materialize(sha, dest, store=store)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        body = {"title": "Deep residual learning for image recognition", "abstract": PAPER}
+        dest.write_text(json.dumps(body if sha == S2_SHA else {"results": [{"title": "Another work", "abstract": "x"}]}))
+        return dest
+
+    monkeypatch.setattr(store_mod, "materialize", materialize)
+    monkeypatch.setenv(describe_write.ABSTRACTS, "all")
+    data = _data(tmp_path, text=False)
+    describe_write._write_record(describe_write._record(
+        _draft(summary_markdown=None, key_contribution=None, grounding=[], lineage=[], labs=[]),
+        {"sids": ["s4"], "mode": "readme-only"}, family="f-resnet", prompt="0" * 8,
+        resolver=describe_write._Resolver(data)), "grounded", data=data, write=True)
+    packet = json.loads(data.packet("f-resnet").read_text())
+    packet["sources"].append({"sid": "bib-openalex-2", "role": "bib", "api": "openalex", "blob": listing})
+    data.packet("f-resnet").write_text(json.dumps(packet))
+    assert describe_write.due(None, data=data, tl=TL) == ["f-resnet"]  # unchecked: the listing may hold text
+    assert describe_write.due(None, data=data, tl=TL, store=world["store"]) == []
+    packet["sources"].append({"sid": "bib-s2-1", "role": "bib", "api": "s2", "blob": S2_SHA})
+    data.packet("f-resnet").write_text(json.dumps(packet))  # a real abstract arrives: due again
+    assert describe_write.due(None, data=data, tl=TL, store=world["store"]) == ["f-resnet"]

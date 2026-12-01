@@ -27,6 +27,11 @@ serve`` and ``stage3 serve`` pair on one spool). Each pass, for every configured
   ad hoc jobs). The tick also runs this step in its refill passes while a runner is refused
   (``refused``). A full worker never uses up the day's restarts or escalates.
 - UNKNOWN or HOST_UNREACHABLE: nothing (never act on an unverified state).
+- A fleet yield request in the recorded job's run-on folder (``YIELD_REQUEST``, written by the
+  worker-window timer when a reserved window's lead time begins, until its ``window_end``): that
+  runner yields as under a worker pause (``_pause_one``: drained, cancelled once idle, never while
+  it holds claims, left off), and no new 2b lane starts while A yields. Its return once the window
+  is over is no restart; a start refused for the window (``WINDOW_REFUSED``) is a capacity refusal.
 
 Size ladder (runner A, JMT 2026-10-08 5:06 PM PT: it grows to match 2b tries inside the worker
 share): ``sizes`` lists (workers, CPUs, GiB) smallest first and ``demand`` names the lane kind it
@@ -47,10 +52,11 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -60,7 +66,13 @@ STALE_S = 15 * 60  # a RUNNING job whose stage3 heartbeat is older than this is 
 SERVING_S = 120  # a heartbeat younger than this means some server is live on the spool
 STARTUP = timedelta(minutes=30)  # env build and sync before the first heartbeat
 RESTARTS_A_DAY = 3  # starts run-on admitted that later died; capacity refusals never count
-CAPACITY = ("NO_CAPACITY", "PROBE_TIMEOUT")  # run-on's reasons for deferring a job it never ran
+# run-on admission's refusal while a reserved window holds the memory (fleet worker windows)
+WINDOW_REFUSED = "memory is reserved for a scheduled window"
+# run-on's reasons for deferring a job it never ran (each is looked for anywhere in the reason)
+CAPACITY = ("NO_CAPACITY", "PROBE_TIMEOUT", WINDOW_REFUSED)
+# a standing job's fleet yield request, under the worker home ($FLEET_HOST_BUDGET_JOB in the job)
+YIELD_REQUEST = ".orca-run/jobs/{job}/yield-request.json"
+NO_ASKS: Mapping[str, str] = MappingProxyType({})  # no runner is asked to yield (``yield_asks``)
 # ``run-on probe`` exits: would be admitted now, refused (with the submit's reason), could not tell
 PROBE_ADMIT, PROBE_REFUSED, PROBE_UNKNOWN = 0, 6, 7
 RESIZE_AFTER = 2  # passes in a row wanting another size
@@ -245,6 +257,7 @@ class Ops(Protocol):
     def cancel(self, job: str) -> None: ...
     def allocation(self, job: str) -> tuple[int, int] | None: ...
     def probe(self, runner: Runner, replacing: str | None) -> tuple[int, str]: ...
+    def yield_request(self, runner: Runner, job: str) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -484,8 +497,8 @@ def _dead(p: Pass, out: Outcome, state: str, age: float | None) -> Outcome:
         out.action, out.detail = "held-disk", f"{record.job} {state}; the disk guard holds new runner jobs"
         return out
     # the tick's own planned stops: a resize, B's night give-way to G (Crawler, 29 Oct: B's
-    # morning return used one of its three restarts every day) and a worker pause
-    planned = record.cancelled_for in ("resize", "g", "pause") and record.cancelled == record.job
+    # morning return used one of its three restarts every day), a worker pause and a fleet window's yield
+    planned = record.cancelled_for in ("resize", "g", "pause", "yield") and record.cancelled == record.job
     if not planned and _restarts_today(record, p.now) >= RESTARTS_A_DAY:
         return _escalate(p, out, state)
     out.action, out.detail = "restart", f"{record.job} {state}; new job from {TEMPLATE}"
@@ -573,7 +586,9 @@ def tries_declaration(summary: Mapping[str, Any] | None, ops: Ops | None = None
     name = TRIES_RUNNER
     if not summary:
         return None, f"runner {name} not read this pass"
-    if summary.get("job_state") != LIVE or summary.get("action") in ("cancel-stale", "resize"):
+    # a yielding A is draining or cancelled: no new 2b lane, so its tries run out and it idles
+    if summary.get("job_state") != LIVE or summary.get("action") in (
+            "cancel-stale", "resize", "held-yield", "yield"):
         return None, (f"runner {name} not running ({summary.get('job')}, "
                       f"{summary.get('job_state')}, {summary.get('action')})")
     runner = next((r for r in runners() if r.name == name), None)
@@ -653,7 +668,7 @@ class RunOn:
             verdict, reason = None, ""
         if verdict == "pending":
             return "PENDING"
-        if verdict == "admission_timeout" or (verdict == "refused" and reason.startswith(CAPACITY)):
+        if verdict == "admission_timeout" or (verdict == "refused" and any(c in reason for c in CAPACITY)):
             return "REFUSED"
         if verdict == "refused":
             return "REJECTED"
@@ -791,6 +806,14 @@ class RunOn:
         code = done.returncode if done.returncode in (PROBE_ADMIT, PROBE_REFUSED) else PROBE_UNKNOWN
         return code, reason
 
+    def yield_request(self, runner: Runner, job: str) -> str | None:
+        """The text of ``job``'s fleet yield request on the worker (``YIELD_REQUEST``), or None."""
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", job):
+            return None
+        path = shlex.quote(YIELD_REQUEST.format(job=job))
+        return self._stat(runner, f"[ -f {path} ] && cat {path} || true") or None
+
     def cancel(self, job: str) -> None:
         done = self._run(["run-on", "cancel", job])
         if done.returncode:
@@ -882,7 +905,8 @@ def ensure(*, spool: str | None = None, dry_run: bool = False, ops: Ops | None =
 
 def _ensure_all(chosen: Sequence[Runner], ops: Ops | None, saved: Mapping[str, Any], hold_submit: bool,
                 pause_gib: float | None, demand: Mapping[str, int] | None,
-                now: datetime | None, dry_run: bool) -> list[dict[str, Any]]:
+                now: datetime | None, dry_run: bool,
+                asked: Mapping[str, str] = NO_ASKS) -> list[dict[str, Any]]:
     ops = ops or RunOn()
     now = now or datetime.now(timezone.utc)
     records = dict(saved.get("runners", {}))
@@ -890,6 +914,10 @@ def _ensure_all(chosen: Sequence[Runner], ops: Ops | None, saved: Mapping[str, A
         demand = live_lanes(sorted({r.demand for r in chosen if r.demand}))
     out = []
     for runner in chosen:
+        if runner.name in asked:
+            out.append(_pause_one(runner, Record.from_mapping(records.get(runner.name)), ops,
+                                  asked[runner.name], dry_run=dry_run, kind="yield"))
+            continue
         result = ensure_one(runner, Record.from_mapping(records.get(runner.name)), ops, now=now,
                             hold_submit=hold_submit, pause_gib=pause_gib,
                             demand=demand.get(runner.demand or "", 0), dry_run=dry_run)
@@ -979,22 +1007,23 @@ def _policy_pass(chosen: Sequence[Runner], ops: Ops | None, saved: Mapping[str, 
                  hold_submit: bool, pause_gib: float | None, demand: Mapping[str, int] | None,
                  now: datetime | None, dry_run: bool, cfg: Mapping[str, Any]) -> list[dict[str, Any]]:
     records = saved.get("runners", {})
+    ops, now = ops or RunOn(), now or datetime.now(timezone.utc)
+    asked = yield_asks(chosen, records, ops, now)
     enabled = cfg.get("big_runner", False) and big_work(saved)
     managed = enabled or records.get("G", {}).get("job") or records.get("B", {}).get("size") == 0
     if not managed:
         # Preserve the original path exactly: no probes, resize ladder or submissions for G.
         return _ensure_all([r for r in chosen if r.name != "G"], ops, saved, hold_submit,
-                           pause_gib, demand, now, dry_run)
+                           pause_gib, demand, now, dry_run, asked)
     by_name = {r.name: r for r in chosen}
     if not _big_layout(by_name):
         return [_hold(r, Record.from_mapping(records.get(r.name)),
                       "big-runner transitions require canonical A/B/G declarations in full mode") for r in chosen]
-    ops, now = ops or RunOn(), now or datetime.now(timezone.utc)
     by_name["B"] = replace(by_name["B"], sizes=B_SIZES, demand="big-B", lanes_per_worker=1)
     out = _big_pass(by_name, records, ops, now, enabled=enabled, hold_submit=hold_submit,
                     pause_gib=pause_gib, demand=demand, dry_run=dry_run,
                     b_gives_way=bool(cfg.get("g_replaces_b", False)) and enabled and night_open(now),
-                    b_boost=bool(cfg.get("b_boost", False)))
+                    b_boost=bool(cfg.get("b_boost", False)), asked=asked)
     return _with_share(out, ops)
 
 
@@ -1025,12 +1054,17 @@ def _small_pass(by_name: Mapping[str, Runner], observed: Mapping[str, Any], ops:
                 night: bool, hold_submit: bool, pause_gib: float | None,
                 demand: Mapping[str, int] | None, dry_run: bool,
                 held: Mapping[str, str] | None = None, b_gives_way: bool = False,
-                b_boost: bool = False) -> list[dict[str, Any]]:
+                b_boost: bool = False, asked: Mapping[str, str] = NO_ASKS) -> list[dict[str, Any]]:
     demands = dict(demand) if demand is not None else live_lanes(["2b"])
     out = []
     for name in ("B", "A"):
         runner = by_name[name]
         record, status, allocation = observed[name]
+        # a fleet window's yield comes before every other transition (cognitive 20 to 22: one more
+        # early exit in the same flat list of cases)
+        if name in asked:
+            out.append(_pause_one(runner, record, ops, asked[name], dry_run=dry_run, kind="yield"))
+            continue
         if name in (held or {}):
             out.append(_hold(runner, record, held[name], status))
             continue
@@ -1270,21 +1304,25 @@ def _big_ready(by_name: Mapping[str, Runner], observed: Mapping[str, Any],
 
 def _draining_small(by_name: Mapping[str, Runner], observed: Mapping[str, Any], ops: Ops, now: datetime, *,
                     hold_submit: bool, pause_gib: float | None, demand: Mapping[str, int] | None,
-                    dry_run: bool) -> list[dict[str, Any]]:
+                    dry_run: bool, asked: Mapping[str, str]) -> list[dict[str, Any]]:
     if observed["G"][1:] == (LIVE, (by_name["G"].cpus, by_name["G"].memory_gib)):
         return _small_pass(by_name, observed, ops, now, night=True, hold_submit=hold_submit,
-                           pause_gib=pause_gib, demand=demand, dry_run=dry_run)
-    return [_hold(by_name[n], observed[n][0], "G must be confirmed inactive before growth", observed[n][1])
+                           pause_gib=pause_gib, demand=demand, dry_run=dry_run, asked=asked)
+    return [_yield_or(asked, by_name[n], observed[n][0], ops, dry_run, lambda n=n: _hold(
+        by_name[n], observed[n][0], "G must be confirmed inactive before growth", observed[n][1]))
             for n in ("B", "A")]
 
 
 def _big_pass(by_name: Mapping[str, Runner], records: Mapping[str, Any], ops: Ops, now: datetime, *,
               enabled: bool, hold_submit: bool, pause_gib: float | None,
               demand: Mapping[str, int] | None, dry_run: bool,
-              b_gives_way: bool = False, b_boost: bool = False) -> list[dict[str, Any]]:
+              b_gives_way: bool = False, b_boost: bool = False,
+              asked: Mapping[str, str] = NO_ASKS) -> list[dict[str, Any]]:
     """Downsize, verify, start G; drain, verify, restore. No grow and G-start in one pass. With
     ``b_gives_way`` B is drained off at night instead of shrunk, and G starts beside A alone;
-    with ``b_boost`` (config) B may want its day boost."""
+    with ``b_boost`` (config) B may want its day boost. A runner in ``asked`` yields instead
+    (``_yield_or``)."""
+
 
     observed = {name: _observed(r, Record.from_mapping(records.get(name)), ops)
                 for name, r in by_name.items()}
@@ -1292,11 +1330,13 @@ def _big_pass(by_name: Mapping[str, Runner], records: Mapping[str, Any], ops: Op
     g_record, g_status, _ = observed["G"]
     if not night and g_status != "inactive":
         small = _draining_small(by_name, observed, ops, now, hold_submit=hold_submit,
-                               pause_gib=pause_gib, demand=demand, dry_run=dry_run)
-        return [_drain_big(by_name["G"], g_record, ops, g_status, dry_run=dry_run),
+                               pause_gib=pause_gib, demand=demand, dry_run=dry_run, asked=asked)
+        return [_yield_or(asked, by_name["G"], g_record, ops, dry_run,
+                          lambda: _drain_big(by_name["G"], g_record, ops, g_status, dry_run=dry_run)),
                 *small]
     if not night and _share([v[2] for v in observed.values()]) is None:
-        return [_hold(by_name[n], observed[n][0], "unknown declaration; restoration held", observed[n][1])
+        return [_yield_or(asked, by_name[n], observed[n][0], ops, dry_run, lambda n=n: _hold(
+            by_name[n], observed[n][0], "unknown declaration; restoration held", observed[n][1]))
                 for n in ("B", "A", "G")]
     b_gives_way, observed, why_b = _b_turn(by_name["G"], observed, ops, now, b_gives_way)
     room = _a_beside_g(by_name, observed, ops, night=night)
@@ -1306,31 +1346,100 @@ def _big_pass(by_name: Mapping[str, Runner], records: Mapping[str, Any], ops: Op
     held = {"A": "no room beside G: G finishes its row, drains, then A returns"} if room is False else None
     out = _small_pass(by_name, observed, ops, now, night=night, hold_submit=hold_submit,
                       pause_gib=pause_gib, demand=demand, dry_run=dry_run, held=held,
-                      b_gives_way=b_gives_way, b_boost=b_boost)
+                      b_gives_way=b_gives_way, b_boost=b_boost, asked=asked)
     out = _on_b(out, _noted, why_b)
     if not night or room is False:
-        return [*out, _drain_big(by_name["G"], g_record, ops, g_status, dry_run=dry_run)]
+        return [*out, _yield_or(asked, by_name["G"], g_record, ops, dry_run,
+                                lambda: _drain_big(by_name["G"], g_record, ops, g_status, dry_run=dry_run))]
     share = _share([v[2] for v in observed.values()])
     g = by_name["G"]
+    if g.name in asked:  # G yields to a reserved window: it is neither restored nor started
+        out.append(_pause_one(g, g_record, ops, asked[g.name], dry_run=dry_run, kind="yield"))
+    else:
+        out, share = _night_g(by_name, observed, out, share, ops, now, hold_submit=hold_submit,
+                              pause_gib=pause_gib, dry_run=dry_run, b_gives_way=b_gives_way)
+    return [{**r, "planned_share": share} for r in out]
+
+
+def _night_g(by_name: Mapping[str, Runner], observed: Mapping[str, Any], out: list[dict[str, Any]],
+             share: dict[str, int] | None, ops: Ops, now: datetime, *, hold_submit: bool,
+             pause_gib: float | None, dry_run: bool, b_gives_way: bool
+             ) -> tuple[list[dict[str, Any]], dict[str, int] | None]:
+    """G's night pass once A and B have had theirs: claims rows again, held until A and B are
+    ready, else ``ensure_one``. Returns the summaries and the planned share."""
+
+    g = by_name["G"]
+    g_record, g_status, _ = observed["G"]
     if g_record.draining and g_status == LIVE and not dry_run:
         ops.drain(g, False)  # A came back beside it: G claims rows again
         g_record = replace(g_record, draining=False)
     if not _big_ready(by_name, observed, out, b_gives_way=b_gives_way):
-        out.append(_hold(g, g_record, READY_WAIT[b_gives_way]))
-    else:
-        result = ensure_one(g, g_record, ops, now=now, hold_submit=hold_submit,
-                            pause_gib=pause_gib, dry_run=dry_run)
-        out.append(_summary(result))
-        out = _after_g(out, result.action, now)
-        if result.action == "restart":
-            share = {"cpus": 6 + g.cpus, "memory_gib": 36 + g.memory_gib}
-    return [{**r, "planned_share": share} for r in out]
+        return [*out, _hold(g, g_record, READY_WAIT[b_gives_way])], share
+    result = ensure_one(g, g_record, ops, now=now, hold_submit=hold_submit,
+                        pause_gib=pause_gib, dry_run=dry_run)
+    out = _after_g([*out, _summary(result)], result.action, now)
+    if result.action == "restart":
+        share = {"cpus": 6 + g.cpus, "memory_gib": 36 + g.memory_gib}
+    return out, share
+
+
+# --- yielding to a reserved worker window ------------------------------------------------------
+
+
+def yield_ask(text: str | None, now: datetime) -> str | None:
+    """Why a job's fleet yield request (``YIELD_REQUEST``'s text) holds its runner now, or None
+    when there is none or its ``window_end`` has passed. An unreadable request holds: the fleet
+    deletes the file when the window is over."""
+
+    if text is None:
+        return None
+    try:
+        request = json.loads(text)
+        ends = datetime.fromisoformat(str(request["window_end"]).replace("Z", "+00:00"))
+        if now >= ends:
+            return None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "a fleet window asks it to yield (unreadable yield-request.json)"
+    return (f"fleet window {request.get('window', '?')} asks it to yield by "
+            f"{request.get('release_by', '?')} until {request['window_end']}")
+
+
+def yield_asks(chosen: Sequence[Runner], records: Mapping[str, Any], ops: Ops,
+               now: datetime) -> dict[str, str]:
+    """The chosen runners whose recorded job has a fleet yield request that holds now, with why.
+    A request that cannot be read over ssh is skipped (the usual pass: never act on an unverified
+    state); ops without the call (older fakes) ask nothing."""
+
+    read = getattr(ops, "yield_request", None)
+    asked: dict[str, str] = {}
+    for runner in chosen if read is not None else ():
+        job = Record.from_mapping(records.get(runner.name)).job
+        try:
+            why = yield_ask(read(runner, job), now) if job else None
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"runner {runner.name}: yield request not read: {exc}"[:300], file=sys.stderr)
+            continue
+        if why:
+            asked[runner.name] = why
+    return asked
+
+
+def _yield_or(asked: Mapping[str, str], runner: Runner, record: Record, ops: Ops, dry_run: bool,
+              other: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """``runner``'s yield (``_pause_one``) when a fleet window asked for it, else ``other()``."""
+
+    if runner.name in asked:
+        return _pause_one(runner, record, ops, asked[runner.name], dry_run=dry_run, kind="yield")
+    return other()
 
 
 def _pause_one(runner: Runner, record: Record, ops: Ops, why: str, *,
-               dry_run: bool) -> dict[str, Any]:
-    """One runner under a worker pause (``pause``): drained while it holds claims, cancelled once
-    its spool is idle (a planned stop, so its return is no restart), left off once inactive."""
+               dry_run: bool, kind: str = "pause") -> dict[str, Any]:
+    """One runner under a worker pause (``pause``) or a fleet window's yield request (``kind``
+    "yield", ``yield_asks``): drained while it holds claims, cancelled once its spool is idle (a
+    planned stop, so its return is no restart), left off once inactive. Claimed work is never
+    killed, even past the request's ``release_by``: the window's holder then waits for it.
+    ``kind`` names the actions and the cancel."""
 
     record, status, _ = _observed(runner, record, ops)
     if status == "inactive":
@@ -1342,14 +1451,14 @@ def _pause_one(runner: Runner, record: Record, ops: Ops, why: str, *,
         if not (record.draining or dry_run):
             ops.drain(runner, True)
             record = replace(record, draining=True)
-        return _summary(Outcome(runner.name, "held-pause",
+        return _summary(Outcome(runner.name, f"held-{kind}",
                                 f"{why}; draining (claims no new job, finishes its claims)", record,
                                 job_state=status))
-    out = Outcome(runner.name, "pause", f"{why}; {record.job} idle, cancelled", record,
+    out = Outcome(runner.name, kind, f"{why}; {record.job} idle, cancelled", record,
                   job_state=status)
     if not dry_run:
         ops.cancel(record.job)
-        out.record = replace(record, cancelled=record.job, cancelled_for="pause")
+        out.record = replace(record, cancelled=record.job, cancelled_for=kind)
     return _summary(out)
 
 

@@ -973,6 +973,18 @@ def test_the_environment_account_wins_over_the_marker(tmp_path: Path,
     assert admission.claude_account(tmp_path / "elsewhere") == "pool"
 
 
+@pytest.mark.parametrize(("kind", "ceiling"), [("describe", "60"), ("2b", "70")])
+def test_the_pick_and_the_gate_take_one_ceiling(tools: Path, tmp_path: Path, kind: str,
+                                                ceiling: str,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MENAGERIE_DESCRIBE_MAX_PCT", "60")
+    _fake(tools / "tools", "lane_admission.py", "print('CLAUDE_ACCOUNT=acct-a')")
+    admission._admit("claude", "model-default", tmp_path, kind)
+    pick, gate = _calls(tools / "tools" / "lane_admission.py.calls")[-2:]
+    assert pick == ["env", "--cwd", str(tmp_path), "--max-pct", ceiling]
+    assert gate == ["gate", "acct-a", "--max-pct", ceiling, "--require-fresh"]
+
+
 def test_unknown_quota_is_refused(tools: Path, tmp_path: Path,
                                   monkeypatch: pytest.MonkeyPatch) -> None:
     _fake(tools / "tools", "lane_admission.py",

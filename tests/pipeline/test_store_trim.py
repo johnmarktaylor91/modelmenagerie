@@ -64,8 +64,9 @@ class World:
 
     def trace(self, model: str, at: str, sha: str, outcome: str = "pass", **kw) -> None:
         extra = {"cls": "torchlens_gap:x"} if outcome == "fail" else {}
+        tl = kw.pop("tl", "2.35.3")
         row = LedgerRow(id=model, stage="trace", at=at, host="w", env="e", recipe_rev=REV,
-                        outcome=outcome, mode="eval", capture="full", tl="2.35.3", trace=sha,
+                        outcome=outcome, mode="eval", capture="full", tl=tl, trace=sha,
                         **extra, **kw)
         append_jsonl([row], self.data.ledger("2026-10"))
 
@@ -120,6 +121,7 @@ class World:
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setenv("MENAGERIE_UNPACK_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("MENAGERIE_STORE_PACK", "0")  # saves written raw, as before pack on write
+    monkeypatch.setattr(store_trim, "PUBLISH_CONFIG", tmp_path / "no-publish.toml")
     return World(tmp_path)
 
 
@@ -614,3 +616,29 @@ def test_a_placement_drops_a_signed_query_an_older_line_recorded():
                           url="https://b.r2.example.com/x.pdf?X-Amz-Signature=ab&X-Amz-Expires=60")
     placed = store_trim._restated(line, location="box:" + "b" * 64)
     assert placed.url == "https://b.r2.example.com/x.pdf" and placed.location.startswith("box:")
+
+
+def test_a_superseded_render_a_live_export_pin_names_is_kept(
+        world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from menagerie.pipeline import publish
+
+    monkeypatch.setattr(publish, "torchlens_pin", lambda: "3.0.2")
+    old, new = world.tree("old-v"), world.tree("new-v")
+    old_svg, old_thumb = world.file("<svg>o</svg>"), world.file("thumb-o", "image/webp")
+    new_svg = world.file("<svg>n</svg>")
+    world.model("m9")
+    world.trace("m9", "2026-10-01T00:00:00Z", old, tl="2.36.0")
+    world.render("m9", "2026-10-01T00:01:00Z", old, svg=old_svg, thumb=old_thumb)
+    world.trace("m9", "2026-11-10T00:00:00Z", new, tl="3.0.2")
+    world.render("m9", "2026-11-10T00:01:00Z", new, svg=new_svg)
+    world.seal([old, old_svg, old_thumb])
+    config = tmp_path / "publish.toml"
+    config.write_text('[export]\npin = "2.36.0"\naccept_pins = ["2.35.3"]\n')
+    assert store_trim.site_view_pins(config) == ("2.36.0", "2.35.3")
+
+    monkeypatch.setattr(store_trim, "PUBLISH_CONFIG", tmp_path / "absent.toml")
+    dry = world.offload("superseded", apply=False)  # the old pages are not live: dropped
+    assert {i["sha256"] for i in dry["items"]} >= {old_svg, old_thumb}
+    monkeypatch.setattr(store_trim, "PUBLISH_CONFIG", config)
+    live = world.offload("superseded", apply=False)  # the export reads 2.36.0: kept
+    assert not {i["sha256"] for i in live["items"]} & {old, old_svg, old_thumb}

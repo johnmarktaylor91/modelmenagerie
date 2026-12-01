@@ -174,6 +174,7 @@ class Data:
     current_rev: dict[str, str]
     pinned: set[str]  # shas any committed file outside the ledger and index names
     tl: str | None = None  # the TorchLens pin; ``None`` keeps a deciding save for every version
+    view_pins: tuple[str, ...] = ()  # pins the site export reads at (``site/publish.toml``)
 
 
 def load(data: DataLayout, extra: Sequence[Path] = ()) -> Data:
@@ -190,7 +191,28 @@ def load(data: DataLayout, extra: Sequence[Path] = ()) -> Data:
             revs[record.get("id", path.stem)] = rev
     from menagerie.pipeline.publish import torchlens_pin
 
-    return Data(list(first.values()), rows, revs, _pinned(data.root, extra), torchlens_pin())
+    return Data(list(first.values()), rows, revs, _pinned(data.root, extra), torchlens_pin(),
+                site_view_pins())
+
+
+PUBLISH_CONFIG = Path(__file__).resolve().parents[2] / "site" / "publish.toml"
+
+
+def site_view_pins(config: Path | None = None) -> tuple[str, ...]:
+    """The TorchLens pins the site export publishes from: its view pin and the accepted pins.
+    A trace deciding at one of them feeds pages that are live, so its saves and renders are kept
+    while the repository pin moves on (a re-trace). Empty when the config is absent."""
+
+    import tomllib
+
+    path = Path(config) if config else PUBLISH_CONFIG
+    try:
+        table = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
+        return ()
+    export = table.get("export", {})
+    pins = [export.get("pin"), *(export.get("accept_pins") or [])]
+    return tuple(dict.fromkeys(str(p) for p in pins if p))
 
 
 def _pinned(root: Path, extra: Sequence[Path]) -> set[str]:
@@ -221,12 +243,15 @@ def _trace_groups(traces: Sequence[LedgerRow], revs: dict[str, str],
 
 
 def _kept_traces(traces: Sequence[LedgerRow], revs: dict[str, str],
-                 tl: str | None = None) -> set[str]:
+                 tl: str | None = None, view_pins: Sequence[str] = ()) -> set[str]:
     """Trace saves no policy may drop: per model, mode and capture the latest, latest passing and
-    latest non-infra saves, and the deciding save at the current recipe and TorchLens pin."""
+    latest non-infra saves, and the deciding save at the current recipe and TorchLens pin and at
+    every pin the site export reads (its pages name that save's renders)."""
 
     by_kind, deciding = _trace_groups(traces, revs, tl)
     kept = {_latest(rows).trace for rows in deciding.values()}
+    for pin in view_pins:
+        kept.update(_latest(rows).trace for rows in _trace_groups(traces, revs, pin)[1].values())
     for rows in by_kind.values():
         picks = (rows, [r for r in rows if r.outcome == "pass"],
                  [r for r in rows if r.outcome != "infra"])
@@ -277,7 +302,7 @@ class View:
         traces = [r for r in data.rows
                   if isinstance(r, LedgerRow) and r.stage == "trace" and r.trace]
         renders = [r for r in data.rows if isinstance(r, RenderRow)]
-        kept = _kept_traces(traces, data.current_rev, data.tl)
+        kept = _kept_traces(traces, data.current_rev, data.tl, data.view_pins)
         owner = {r.trace: r.id for r in traces}
         tiles = {a.sha256 for r in renders for a in r.renders if a.kind == "tiles"}
         summaries = {r.summary: r.id for r in data.rows
