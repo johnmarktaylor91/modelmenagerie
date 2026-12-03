@@ -735,7 +735,7 @@ def _describe_fields(model: ModelRecord, describe: DescribeRecord) -> dict[str, 
         "summary_checked": describe.grounding_state == "grounded",
         "tagline": describe.tagline if prose else None,
         "summary_markdown": describe.summary_markdown if prose else None,
-        "key_contribution": describe.key_contribution if prose else None,
+        "main_contribution": describe.key_contribution if prose else None,
         "member_note": _member_note(member) if prose else None,
         "keywords": list(describe.keywords),
         "field": describe.field,
@@ -918,8 +918,7 @@ def write_assets(path: Path, records: Sequence[Mapping[str, Any]]) -> None:
 def _write_jsonl(path: Path, rows: Iterable[Mapping[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
-            handle.write(json.dumps(row, sort_keys=True, separators=(",", ":"),
-                                    ensure_ascii=False) + "\n")
+            handle.write(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
 
 
 def _write_export(out: Path, records: list[dict[str, Any]], funnel: dict[str, Any],

@@ -124,7 +124,7 @@ export interface ModelRecord {
   summary_basis?: string | null;
   /** True when the summary was checked against its sources after it was written; absent or false otherwise. */
   summary_checked?: boolean | null;
-  key_contribution?: string | null;
+  main_contribution?: string | null;
   /** What sets this model apart within its family, from the same describe pass as the summary. */
   member_note?: string | null;
   /** How many other models show the same summary text (a summary is written per family). */

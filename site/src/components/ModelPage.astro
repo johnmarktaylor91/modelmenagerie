@@ -36,7 +36,7 @@ const details = modelDetails(model, variant);
 const pdfInSomeVariant = model.variants.some((candidate) => candidate.pdf !== null);
 const summaryHtml = renderSummaryMarkdown(model.summary_markdown);
 const tagline = isPresent(model.tagline) ? model.tagline : null;
-const keyContribution = isPresent(model.key_contribution) ? model.key_contribution : null;
+const keyContribution = isPresent(model.main_contribution) ? model.main_contribution : null;
 // A summary is written once per family and shown on every member's page. The member note is
 // the part about this model; the page says when the rest is about the family.
 const memberNoteHtml = renderSummaryMarkdown(model.member_note);

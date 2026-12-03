@@ -673,3 +673,21 @@ def test_sync_site_data_copies_the_side_lists_when_present(tmp_path: Path,
         (export / name).write_text("{}\n")
     copied = sync.sync_site_data(export, tmp_path / "site-data")
     assert {p.name for p in copied} == {*sync.DATA_FILES, *sync.OPTIONAL_FILES}
+
+
+def test_a_hyphenated_contribution_passes_the_pull_leak_scan(tmp_path: Path) -> None:
+    """A field named key_* made gitleaks hold the 2 Dec export; the field is main_contribution now."""
+
+    import shutil
+    import subprocess
+
+    if not shutil.which("gitleaks"):
+        pytest.skip("gitleaks not installed")
+    row = {"stable_id": "m1", "main_contribution": "-".join(["Alpha", "EO", "2.0"]) + " adapts a model"}
+    path = tmp_path / "models.jsonl"
+    publish._write_jsonl(path, [row])
+    assert '"main_contribution":"Alpha-EO-2.0' in path.read_text(encoding="utf-8")
+    done = subprocess.run(["gitleaks", "dir", str(path), "--no-banner", "--config", str(REPO / ".gitleaks.toml")]
+                          if (REPO / ".gitleaks.toml").exists() else ["gitleaks", "dir", str(path), "--no-banner"],
+                          capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr[-300:]
