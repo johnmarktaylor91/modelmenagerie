@@ -202,6 +202,8 @@ HANDLERS.update({
     "store materialize": lambda a: str(_mod("store").materialize(
         a.sha256, a.dest, store=StoreLayout.from_env())),
     "store trim-unpack": lambda a: _mod("store").trim_unpack_cache(a.root),
+    "family split": lambda a: _mod("family_edit").split(a.old, a.groups, data=DataLayout.from_env()),
+    "family merge": lambda a: _mod("family_edit").merge(a.old, a.new, data=DataLayout.from_env()),
     "family seed": lambda a: _mod("research").seed_family(a.ids, data=DataLayout.from_env()),
     "packet write": lambda a: _mod("research").packet_write(
         a.family, a.file, store=StoreLayout.from_env(), data=DataLayout.from_env()),
@@ -520,6 +522,12 @@ def _add_lane_verbs(sub: Any) -> None:
 
     family = _group(sub, "family", "family membership")
     _verb(family, "family seed", "propose a family from seeds").add_argument("ids", nargs="+")
+    p = _verb(family, "family split", "partition members using a JSON object of family keys to ids")
+    p.add_argument("old")
+    p.add_argument("groups", type=_paper_decision)
+    p = _verb(family, "family merge", "move one family into its canonical packet")
+    p.add_argument("old")
+    p.add_argument("new")
     packet = _group(sub, "packet", "family packets")
     p = _verb(packet, "packet write", "check a draft packet and write it")
     p.add_argument("family")

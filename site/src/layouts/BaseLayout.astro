@@ -8,8 +8,7 @@ import "../styles/global.css";
 import SeoHead from "@/components/SeoHead.astro";
 import SiteSearch from "@/components/SiteSearch.astro";
 import { ASSET_ORIGIN } from "@/lib/assets";
-import { getSiteCounts } from "@/lib/counts";
-import { datasetVersion, isLaunched } from "@/lib/stage";
+import { isLaunched } from "@/lib/stage";
 import { websiteJsonLd } from "@/lib/seo";
 import { CONTENT_LICENCE, SITE_NAME, TORCHLENS } from "@/lib/site";
 
@@ -35,13 +34,10 @@ interface Props {
   noindex?: boolean;
 }
 
-const modelCount = new Intl.NumberFormat("en").format(getSiteCounts().validated);
-// Preview builds carry the preview tag; PUBLIC_SITE_STAGE=launch shows the dataset version instead.
 const launched = isLaunched();
-const version = datasetVersion();
 const {
   title,
-  description = `Architecture diagrams of ${modelCount} neural networks, traced with TorchLens. Browse, zoom and download.`,
+  description = "Architecture diagrams of neural networks, traced with TorchLens. Browse, zoom and download.",
   ogImage,
   ogImageAlt,
   ogType,
@@ -113,11 +109,7 @@ const currentState = (href: string) => (pathname === href ? "page" : pathname.st
           </a>
           {
             launched ? (
-              version && (
-                <a class="preview-tag" href="/dataset/" title={`Dataset release ${version}`}>
-                  {version}
-                </a>
-              )
+              <a class="preview-tag" href="/dataset/">Latest release</a>
             ) : (
               <a class="preview-tag" href="/about/#status" title="Preview release: what has been checked so far">preview</a>
             )

@@ -16,8 +16,11 @@ The refusal rules (BUILD-PLAN r2 section 5): ``launch_first`` tries its roles in
 2b go to whichever lab is admitted and a refusal slows the run without stopping it. A step that
 no listed role admits is queued (``queue/<label>.json`` in the work root) with its trigger, and
 ``requeue`` (the run's watcher calls it every 30 minutes) re-reads admission and starts what it
-now admits. A Google implementation lane has network and may write outside its folder, so 2b
-reaches it only as the third option after both main labs refuse, and ``measures`` flags it.
+now admits. A Google implementation lane has network and may write outside its folder, and
+``measures`` flags it. The third-lab seat is the third option after both main labs refuse; a main
+role that fleet routing sends to the Google seat is a main lab and takes the same handling
+(network on, the fabrication review, a reviewer from another lab). A role's lab is its resolved
+harness (``lab_of``), never a fixed name (Lead, 4 Dec 2026).
 A lab-tied step (``lab``) refuses with ``lab_mismatch`` and queues when routing moves its role
 to the other lab (BUILD-PLAN r3 section 1, item 4).
 """
@@ -49,8 +52,9 @@ WEB_TOOLS = "WebFetch,WebSearch,mcp__executor"  # what a Claude lane without web
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 UNIT = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._-]{0,127}\.service")
 HARNESSES = ("claude", "codex", "antigravity")
-# The two main labs' lab-agnostic roles, and the Google seats.
-MAIN_ROLES = {"model-default": "claude", "model-implementation": "codex"}
+# The two main labs' lab-agnostic roles, and the Google seats. A role's lab is the harness it
+# resolves to at launch (``lab_of``), never a name kept here: fleet routing moves roles between labs.
+MAIN_ROLES = ("model-default", "model-implementation")
 THIRD_LAB_IMPLEMENT = "model-implementation-third-lab"
 THIRD_LAB_REVIEW = "model-review-third-lab-plan"
 # Google lanes: which kinds may run there. A 2b lane there has network (see the module docstring).
@@ -467,6 +471,19 @@ def _writable() -> tuple[Path, ...]:
             *([StoreLayout(Path(store)).root] if store else []))
 
 
+def _seat_lines(text: str, minutes: int) -> str:
+    """The ``Scope:`` and ``Stop when:`` lines the fleet's tri-lab seat guard (agy-bg.sh) requires
+    of a Google prompt, added when the brief lacks them."""
+
+    out = ""
+    if not re.search(r"^\s*[*_>-]*\s*Scope:", text, re.M | re.I):
+        out += "\nScope: exactly the items this brief names; nothing else.\n"
+    if not re.search(r"^\s*[*_>-]*\s*Stop when:", text, re.M | re.I):
+        out += (f"\nStop when: the result file this brief names is written, or the "
+                f"{minutes}-minute lane budget ends.\n")
+    return out
+
+
 def _agy_argv(role: str, brief: Path, label: str, minutes: int, *, read_only: bool,
               answer: str = "files") -> tuple[list[str], Path, Path | None]:
     """``agy-bg.sh`` for a Google lane: its argv, the result file it writes and, read-only, the
@@ -477,7 +494,8 @@ def _agy_argv(role: str, brief: Path, label: str, minutes: int, *, read_only: bo
     prompt = folder / "prompt.md"
     note = ("" if not read_only else BLOCKS_NOTE if answer == "blocks"
             else READ_ONLY_NOTE.replace("{folder}", str(brief.parent)))
-    prompt.write_text(brief.read_text(encoding="utf-8") + note, encoding="utf-8")
+    text = brief.read_text(encoding="utf-8") + note
+    prompt.write_text(text + _seat_lines(text, minutes), encoding="utf-8")
     argv = [_agy_bg(), str(folder / "lane.log"), str(prompt), "--role", role,
             "--cd", str(brief.parent), "--label", label,
             "--max-runtime-min", str(min(minutes, 240))]
@@ -544,9 +562,12 @@ def _check_kind(kind: str, harness: str, role: str, network_ok: bool) -> None:
         return
     if kind not in ANTIGRAVITY_KINDS:
         raise RecordError(f"a {kind} lane does not run on the Google seat ({role})")
-    if kind == "2b" and not network_ok:
+    if kind == "2b" and not network_ok and role not in MAIN_ROLES:
         raise RecordError(f"{role} has network: a 2b lane reaches it only after both main labs "
                           "refuse (launch_first)")
+    # A main role routed to the Google seat (model-implementation since 30 Nov 2026) is the second
+    # main lab and runs a 2b lane with the third-lab handling: network on (lease ``web``), the
+    # fabrication review, and a reviewer from another lab (Lead, 4 Dec 2026 5:36 PM ET).
 
 
 def _check_lab(lab: str | None, harness: str, role: str) -> None:
@@ -720,8 +741,15 @@ def unpack(lease: Mapping[str, Any]) -> list[str]:
 # --- the refusal rules: first admitted role, else a queued step -------------------------------
 
 
+def lab_of(role: str, account: str = "pool") -> str:
+    """The lab a role runs on now: the harness it resolves to (``claude``, ``codex`` or
+    ``antigravity``). Comparing two labs compares these, never role names."""
+
+    return str(_resolve(role, account)["harness"])
+
+
 def other_role(role: str) -> str | None:
-    """The other main lab's lab-agnostic role, or ``None`` for any other role."""
+    """The other main role (the second main lab at launch), or ``None`` for any other role."""
 
     labs = list(MAIN_ROLES)
     return labs[1 - labs.index(role)] if role in labs else None

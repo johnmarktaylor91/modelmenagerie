@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from pathlib import Path
 
@@ -91,6 +92,22 @@ def test_the_working_set_stays(world: World, tmp_path: Path) -> None:
     assert summary["done"] == 0 and summary["working_set"] == 1
     assert summary["short_of_target"] == summary["local_before"]
     assert world.store.blob(queued).is_dir() and world.store.blob(young).is_dir()
+
+
+def test_a_stale_staged_axon_attempt_is_not_the_working_set(tmp_path: Path) -> None:
+    sha_old, sha_new = "a" * 64, "b" * 64
+    for batch, sha, age in (("cpu-old", sha_old, 3 * 86400), ("cpu-new", sha_new, 3600)):
+        result = tmp_path / "axon" / batch / "attempts" / "m1" / "result.json"
+        result.parent.mkdir(parents=True)
+        result.write_text(f'{{"trace": "{sha}"}}')
+        os.utime(result, (time.time() - age, time.time() - age))
+    spool = tmp_path / "spool-A" / "new" / "r.json"  # a queued request stays whatever its age
+    spool.parent.mkdir(parents=True)
+    spool.write_text(f'{{"trace": "{"c" * 64}"}}')
+    os.utime(spool, (time.time() - 9 * 86400,) * 2)
+    found = store_ceiling.working_set((str(tmp_path / "axon" / "*" / "attempts" / "*" / "result.json"),
+                                       str(tmp_path / "spool-*" / "new" / "*.json")))
+    assert found == {sha_new, "c" * 64}
 
 
 def test_only_trace_saves_and_extracted_pdfs_are_offloadable(world: World) -> None:

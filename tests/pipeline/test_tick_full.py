@@ -770,3 +770,17 @@ def test_claimable_skips_gpu_jobs_while_the_window_is_shut(tmp_path: Path, monke
     monkeypatch.setattr(worker, "in_gpu_window", lambda at=None: True)
     assert tick_full._claimable(str(tmp_path / "spool")) == 2
     assert tick_full._claimable(str(tmp_path / "none")) == 0
+
+
+def test_a_repair_round_runs_on_a_main_role_whose_resolved_lab_differs_from_the_author(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from menagerie.pipeline import admission, review, tick_full
+
+    labs = {"model-default": "claude", "model-implementation": "antigravity"}
+    monkeypatch.setattr(admission, "lab_of", lambda role, account="pool": labs[role])
+    monkeypatch.setattr(review, "_authors", lambda: {"f-a": "lane-a", "f-b": "lane-b"})
+    harness = {"lane-a": "antigravity", "lane-b": "claude"}
+    monkeypatch.setattr(review, "author_of", lambda run: {"harness": harness[run]})
+    assert tick_full.repair_role("f-a") == "model-default"  # Google authored: the Claude seat
+    assert tick_full.repair_role("f-b") == "model-implementation"  # Claude authored: the routed seat
+    assert tick_full.repair_role("f-unknown") == tick_full.REPAIR_ROLE  # no author on record

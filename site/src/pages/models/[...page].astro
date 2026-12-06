@@ -372,6 +372,18 @@ const { groups, sorts } = getListingControls();
     }
   }
 
+  /* Keep the 48 static cards searchable while skipping layout of distant card contents. */
+  @media (max-width: 559px) {
+    :global(:root:not([data-listing-view="list"])) .listing__grid :global(.model-card) {
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto 18rem;
+    }
+
+    :global(:root:not([data-listing-view="list"])) .listing__grid :global(.model-card--text) {
+      contain-intrinsic-block-size: auto 7rem;
+    }
+  }
+
   /* List view: one dense row per model, small picture, facts in columns on wide screens. */
   :global(:root[data-listing-view="list"]) .listing__grid {
     display: flex;

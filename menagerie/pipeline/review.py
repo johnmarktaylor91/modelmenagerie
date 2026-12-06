@@ -174,7 +174,8 @@ def pick_reviewer(run_id: str, *, data: DataLayout, exclude: frozenset[str] = fr
     if author["handed_off_to"]:
         authors |= set(harnesses.values())
     prompt = prompt_version()
-    for role in (*[r for r in MAIN_ROLES if harnesses[r] not in authors], *_third_lab()):
+    third = [r for r in _third_lab() if _role_harness(r) not in authors]  # resolved lab, not a name
+    for role in (*[r for r in MAIN_ROLES if harnesses[r] not in authors], *third):
         if role not in exclude and calibration.counts(role, prompt, data=data):
             return role
     raise ReviewError(f"no calibrated reviewer at prompt {prompt} for a lane authored on "

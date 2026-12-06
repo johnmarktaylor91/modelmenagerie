@@ -11,9 +11,10 @@ import { formatNumber, taskLabel } from "@/lib/labels";
 
 interface Props {
   family: Family;
+  historical?: boolean;
 }
 
-const { family } = Astro.props;
+const { family, historical = false } = Astro.props;
 const tasks = [...new Set(family.members.map((member) => taskLabel(member.category)))];
 const count = family.members.length;
 const lede = `${formatNumber(count)} ${count === 1 ? "model" : "models"}${tasks.length === 1 && tasks[0] ? `, ${tasks[0].toLowerCase()}` : ""}. Fewest parameters first.`;
@@ -48,9 +49,9 @@ const summaryRest = renderSummaryMarkdown(summaryBlocks.slice(1).join("\n\n"));
         </p>
       )
     }
-    <p class="family-browse">
+    {!historical && <p class="family-browse">
       <a class="textlink" href={`/models/?family=${encodeURIComponent(family.name)}`}>Filter and sort these in the model list</a>
-    </p>
+    </p>}
   </header>
 
   {

@@ -177,6 +177,24 @@ def _repair_hub(repairs: Sequence[str], held: set[str], room: int) -> tuple[list
     return chosen, None
 
 
+def repair_role(family: str) -> str:
+    """The main role a repair round runs on: the one whose resolved lab differs from the lab that
+    authored the family's recipe (``REPAIR_ROLE`` first). The author's lab is its lane's harness;
+    when it is unknown, or both roles resolve to it, ``REPAIR_ROLE``."""
+
+    from menagerie.pipeline import admission, review
+    from menagerie.pipeline.records import RecordError
+
+    try:
+        author = review.author_of(review._authors()[family])["harness"]
+        for role in (REPAIR_ROLE, *(r for r in admission.MAIN_ROLES if r != REPAIR_ROLE)):
+            if admission.lab_of(role) != author:
+                return role
+    except (KeyError, review.ReviewError, admission.Refused, RecordError, OSError, ValueError):
+        pass
+    return REPAIR_ROLE
+
+
 def _launch_repairs(families: Sequence[str], data: DataLayout) -> list[str]:
     """Repair rounds on the hub, on ``REPAIR_ROLE`` alone and never queued: a refusal (that seat
     has no headroom) is held, and the next pass asks again. A different lab from the recipe's
@@ -191,7 +209,8 @@ def _launch_repairs(families: Sequence[str], data: DataLayout) -> list[str]:
             runs.append(LAUNCH_SPENT)
             continue
         try:
-            runs.append(implement.launch(family, role=REPAIR_ROLE, data=data, queue=False))
+            runs.append(implement.launch(family, role=repair_role(family), data=data,
+                                         queue=False))
         except admission.Refused as refused:
             runs.append(f"held: {refused.result.get('why')}")
     return runs

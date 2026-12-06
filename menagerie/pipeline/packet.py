@@ -214,12 +214,14 @@ def _check_places(packet: Packet, errors: list[str]) -> None:
 
 
 def _check_citation(packet: Packet, errors: list[str]) -> None:
+    from menagerie.pipeline.proceedings import verified_url
+
     if packet.availability.paper != "found":
         return
     cite = packet.citation
     if cite is None:
         errors.append("paper is found but there is no citation")
-    elif not (cite.arxiv or cite.doi) and "no_identifier" not in packet.search.note:
+    elif not (cite.arxiv or cite.doi or verified_url(packet)) and "no_identifier" not in packet.search.note:
         errors.append("the citation has no arXiv id or DOI: add one, or write no_identifier "
                       "in search.note")
 

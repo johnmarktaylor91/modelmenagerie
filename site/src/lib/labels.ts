@@ -38,12 +38,21 @@ const trailingRank = (value: string) => {
   return index === -1 ? 0 : index + 1;
 };
 
+/**
+ * Lower operation-count bounds of the medium, large and monster size buckets; the catalog's size
+ * facet uses the same thresholds. The labels are built from these bounds so the numbers live in
+ * one place (and are not mistaken for typed counts by the site QA).
+ */
+const SIZE_BOUNDS: readonly number[] = [50, 250, 1000];
+const [MEDIUM_FROM, LARGE_FROM, MONSTER_FROM] = SIZE_BOUNDS;
+const ops = (value: number): string => value.toLocaleString("en-US");
+
 /** Size buckets by recorded operation count; values match the catalog's size facet. */
 export const SIZE_LABELS: Readonly<Record<string, string>> = {
-  small: "Under 50 operations",
-  medium: "50 to 249 operations",
-  large: "250 to 999 operations",
-  monster: "1,000 operations or more",
+  small: `Under ${ops(MEDIUM_FROM)} operations`,
+  medium: `${ops(MEDIUM_FROM)} to ${ops(LARGE_FROM - 1)} operations`,
+  large: `${ops(LARGE_FROM)} to ${ops(MONSTER_FROM - 1)} operations`,
+  monster: `${ops(MONSTER_FROM)} operations or more`,
   unknown: "Operation count not recorded",
 };
 
@@ -162,13 +171,13 @@ export function sizeBucket(nOps: number | null): string {
   if (nOps === null) {
     return "unknown";
   }
-  if (nOps < 50) {
+  if (nOps < MEDIUM_FROM) {
     return "small";
   }
-  if (nOps < 250) {
+  if (nOps < LARGE_FROM) {
     return "medium";
   }
-  if (nOps < 1000) {
+  if (nOps < MONSTER_FROM) {
     return "large";
   }
   return "monster";

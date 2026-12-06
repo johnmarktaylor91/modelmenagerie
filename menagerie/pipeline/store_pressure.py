@@ -42,8 +42,9 @@ UNIT = "menagerie-store-box-daily.service"
 # The ceiling's working set, as ``store_trim_job.sh`` passes it (under the worker's $HOME).
 WORKING_SET = ("scratch/menagerie/spool-*/new/*.json", "scratch/menagerie/spool-*/claimed/*.json",
                "scratch/menagerie/spool-*/stage3/new/*.json",
-               "scratch/menagerie/spool-*/stage3/claimed/*.json",
-               "scratch/menagerie/axon/*/attempts/*/result.json")
+               "scratch/menagerie/spool-*/stage3/claimed/*.json")
+# Staged axon attempts count only while fresh: one the render job's tidy missed is no live work.
+AXON_ATTEMPTS = "scratch/menagerie/axon"
 SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -69,8 +70,10 @@ def worker_listing(host: str, path: str, *, timeout: float = 60.0) -> tuple[dict
     if not host:
         raise OSError("MENAGERIE_RUNNER_HOST is not set; it names the worker's ssh alias")
     globs = " ".join(WORKING_SET)
+    fresh = (f"find {AXON_ATTEMPTS} -path '*/attempts/*/result.json' "
+             f"-mtime -{store_ceiling.AXON_STALE_DAYS:g} -exec cat {{}} + 2>/dev/null")
     command = (f"cd {shlex.quote(path)}/sha256 && find . -type f -printf '%P %b\\n'; "
-               f"cd && cat {globs} 2>/dev/null | grep -oE '[0-9a-f]{{64}}' | sed 's/^/keep /'")
+               f"cd && (cat {globs} 2>/dev/null; {fresh}) | grep -oE '[0-9a-f]{{64}}' | sed 's/^/keep /'")
     done = subprocess.run(["ssh", host, f"({command}) | gzip -1"], capture_output=True, check=False,
                           timeout=timeout)
     if done.returncode:

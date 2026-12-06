@@ -197,9 +197,21 @@ def _authors(records: Mapping[str, Any], apis: Sequence[str]) -> tuple[str, ...]
                  if any(AUTHORS[a](records.get(a) or {}))), ())
 
 
-def _first_public(records: Mapping[str, Any], apis: Sequence[str]) -> str | None:
-    dates = [d for d in _given(DATES, records, apis) if date_note("date", d) is None]
+def _first_public(records: Mapping[str, Any], apis: Sequence[str],
+                  arxiv: str | None = None) -> str | None:
+    """The earliest agreeing date; an arXiv id's own month counts, since the API records often
+    carry only the later venue date (the id is assigned at the first submission)."""
+
+    dates = [d for d in (*_given(DATES, records, apis), _arxiv_month(arxiv))
+             if d and date_note("date", d) is None]
     return min(dates, key=_date_order) if dates else None
+
+
+def _arxiv_month(arxiv: str | None) -> str | None:
+    """``YYYY-MM`` of a new-style arXiv id (``YYMM.number``); nothing for any other id."""
+
+    match = re.fullmatch(r"(\d\d)(0[1-9]|1[0-2])\.\d{4,5}", arxiv or "")
+    return f"20{match[1]}-{match[2]}" if match else None
 
 
 def _date_order(value: str) -> tuple[int, int, int, int]:
@@ -252,7 +264,7 @@ def _filled(base: Citation, records: Mapping[str, Any], apis: Sequence[str],
                             if a in records})
     agreed = _agreed_records(records, apis)
     work_id = str((agreed.get("openalex") or {}).get("id") or "").rsplit("/", 1)[-1]
-    first = _first_public(records, apis)
+    first = _first_public(records, apis, base.arxiv)
     given = {
         "authors": _authors(records, apis), "first_public": first,
         "basis": basis if first else None, "venue": _venue(records, apis),

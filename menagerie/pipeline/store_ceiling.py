@@ -102,13 +102,27 @@ def local_blobs(store: StoreLayout) -> dict[str, Local]:
     return found
 
 
-def working_set(patterns: Sequence[str]) -> set[str]:
-    """Every sha any file matching ``patterns`` names (queued and running requests)."""
+# A staged axon attempt is tidied from the worker when its render job ends; one left behind (a failed
+# or abandoned render) is no live work, and its sha list would pin the batch's trace saves forever
+# (13.8 GiB of them on 4 Dec 2026). Staging and rendering take hours, so a file older than this is stale.
+AXON_STALE_DAYS = 2.0
+
+
+def _stale(name: str, now: float) -> bool:
+    return "/axon/" in name and now - os.stat(name).st_mtime > AXON_STALE_DAYS * 86400
+
+
+def working_set(patterns: Sequence[str], *, now: float | None = None) -> set[str]:
+    """Every sha any file matching ``patterns`` names (queued and running requests); a staged
+    axon attempt older than ``AXON_STALE_DAYS`` is left out."""
 
     shas: set[str] = set()
+    now = time.time() if now is None else now
     for pattern in patterns:
         for name in glob.glob(os.path.expanduser(pattern)):
             try:
+                if _stale(name, now):
+                    continue
                 shas.update(store_trim.HEX.findall(Path(name).read_text(errors="replace")))
             except (FileNotFoundError, IsADirectoryError):  # claimed or finished meanwhile
                 continue

@@ -75,6 +75,17 @@ def test_third_lab_when_no_main_role_is_independent(lab, data, tmp_path):
 
 
 
+def test_a_google_authored_lane_is_reviewed_by_another_resolved_lab(lab, data):
+    """model-implementation routed to the Google seat authors a 2b lane: the reviewer comes from
+    another resolved lab, and the third-lab seat (also Google) is never its own reviewer."""
+    _seat_all(data)
+    lab.runs["agy-run"] = _run("antigravity", "g-neon")
+    assert review.pick_reviewer("agy-run", data=data) == "model-design-review"
+    lab.harness["model-design-review"] = lab.harness["model-default"] = "antigravity"
+    with pytest.raises(review.ReviewError, match="no calibrated reviewer"):
+        review.pick_reviewer("agy-run", data=data)
+
+
 def test_a_held_third_lab_seat_is_never_picked(lab, data, monkeypatch):
     _seat_all(data)
     lab.harness["model-default"] = "codex"  # only the third lab is independent of a Codex author

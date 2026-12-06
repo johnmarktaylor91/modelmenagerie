@@ -2,7 +2,7 @@
 import FamilyPage from "@/components/FamilyPage.astro";
 import BaseLayout from "@/layouts/BaseLayout.astro";
 import { emptyFamily, fixtureFamily, fixturePagesEnabled } from "@/fixtures/records";
-import { listFamilyPages, type Family } from "@/lib/families";
+import { historicalFamilyPages, listFamilyPages, type Family } from "@/lib/families";
 import { formatNumber } from "@/lib/labels";
 
 export function getStaticPaths() {
@@ -10,13 +10,15 @@ export function getStaticPaths() {
   const fixtures = fixturePagesEnabled()
     ? [fixtureFamily(), emptyFamily()].map((family) => ({ params: { slug: family.slug }, props: { family, fixture: true } }))
     : [];
-  return [...real, ...fixtures];
+  const historical = historicalFamilyPages().filter((family) => !real.some((row) => row.params.slug === family.slug))
+    .map((family) => ({ params: { slug: family.slug }, props: { family, fixture: false, historical: true } }));
+  return [...real, ...fixtures, ...historical];
 }
 
-const { family, fixture } = Astro.props as { family: Family; fixture: boolean };
+const { family, fixture, historical = false } = Astro.props as { family: Family; fixture: boolean; historical?: boolean };
 const description = `${formatNumber(family.members.length)} models in the ${family.displayName} family, each with its architecture diagram traced with TorchLens.`;
 ---
 
 <BaseLayout title={`${family.displayName} family`} description={description} noindex={fixture}>
-  <FamilyPage family={family} />
+  <FamilyPage family={family} historical={historical} />
 </BaseLayout>

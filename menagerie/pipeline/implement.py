@@ -827,6 +827,9 @@ def _guard_standin(member: str, made: Draft, data: DataLayout) -> None:
     hit = standin.detect(candidate, found)
     if hit:
         raise RecordError(f'{hit[0]}: done refuses {hit[1]}')
+    if ((named := standin.identity(candidate, data)) and named[0] == standin.IDENTITY_BLOCKING
+            and member not in standin.reviewed(data)):
+        raise RecordError(f'{named[0]}: done refuses {named[1]}')
     if old.give_up and old.give_up.cls == 'june_code:flagged' and (
             old.recipe is not None and old.recipe.rev == made.recipe.rev):
         raise RecordError('june_code:flagged: done needs a new verified recipe revision')
@@ -1093,9 +1096,11 @@ def launch(family: str, *, role: str, data: DataLayout, tier: str | None = None,
            worker: dict[str, Any] | None = None, cfg: Mapping[str, Any] | None = None) -> str:
     """Start one 2b lane for a family, with web tools off, on the first admitted lab.
 
-    ``role`` is tried first, then the other main lab's role, then the Google implementation seat
-    (it has network, so ``measures`` flags the lane); a repair round (the brief carries a
-    ``fabrication`` review) stays on ``role``, the author's lab. When none is admitted the step
+    ``role`` is tried first, then the other main role, then the Google implementation seat (it
+    has network, so ``measures`` flags the lane). A main role routed to the Google seat is a main
+    lab: it runs with the same handling (``admission._check_kind``). A repair round (the brief
+    carries a ``fabrication`` review) stays on ``role``, which the caller picked as a lab other
+    than the recipe author's (``tick_full.repair_role``). When none is admitted the step
     is queued for ``requeue``. ``tier`` is the plan's case for the family, recorded for
     ``measures``. Returns: the lane's run id, or ``queued:2b-<family>``. Side effects: the brief
     and wrapper under ``work_dir("2b")``, the lane, its lease on the family, its launch event

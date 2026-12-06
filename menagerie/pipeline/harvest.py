@@ -391,7 +391,7 @@ def _classic_draft(row: Row, data: DataLayout, module: str, build: str, example:
 
 
 PAPER_LINK = re.compile(r"https?://\S+?\.pdf|arxiv\.org/abs/\d{4}\.\d{4,5}")
-QUOTED_TITLE = re.compile(r"[\"“]([^\"”]{8,}?)\.?[\"”]")
+QUOTED_TITLE = re.compile(r"[\"“]([^\"”\n]{8,}?)\.?[\"”]")
 
 
 def classic_paper(module: str, build: str, *, family: str | None = None

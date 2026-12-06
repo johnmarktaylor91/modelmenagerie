@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,13 @@ import pytest
 from menagerie.pipeline import store_box
 
 A, B, C = "a" * 64, "b" * 64, "c" * 64
+REAL_BOOK = store_box.book_window
+
+
+@pytest.fixture(autouse=True)
+def no_real_worker_window(monkeypatch):
+    """No test books or releases a window in the live register."""
+    monkeypatch.setattr(store_box, "book_window", lambda host, state, now=None: None)
 
 
 def make_store(tmp_path: Path) -> Path:
@@ -367,3 +376,114 @@ def test_the_worker_place_script_checks_a_packed_restore_by_its_stream(tmp_path)
                           check=True, capture_output=True, text=True)
     assert json.loads(done.stdout) == {f"{sha}.tar.gz": sha}
     assert (root / "sha256" / sha[:2] / f"{sha}.tar.gz").is_file()
+
+
+# --- the batch's own worker window ---------------------------------------------------------------
+
+NOW = dt.datetime(2026, 12, 5, 14, 0, tzinfo=dt.timezone.utc)
+MINE = {"id": "w-menagerie-store-20261205T140000Z", "host": "w", "holder": "menagerie-store",
+        "start": NOW.timestamp(), "end": NOW.timestamp() + 3600, "lead_minutes": 15}
+
+
+def _window_run(monkeypatch, rows, calls, fail_add=False):
+    def run(cmd, **kw):
+        calls.append(cmd[1:])
+        if cmd[1] == "list":
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"windows": rows}), "")
+        if cmd[1] == "add" and fail_add:
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, "w-menagerie-store-X  scheduled\n  more", "")
+    monkeypatch.setattr(store_box.subprocess, "run", run)
+    return REAL_BOOK
+
+
+def test_book_window_adds_a_holder_window_after_a_short_delay(tmp_path, monkeypatch):
+    calls = []
+    book = _window_run(monkeypatch, [], calls)
+    assert book("w", tmp_path, NOW) == "w-menagerie-store-X"
+    add = calls[-1]
+    assert add[0] == "add" and add[add.index("--holder") + 1] == "menagerie-store"
+    assert add[add.index("--start") + 1] == "2026-12-05T14:10:00Z"
+    assert add[add.index("--memory-gib") + 1] == "2" and add[add.index("--project") + 1] == "menagerie"
+
+
+def test_book_window_reuses_a_live_window_instead_of_stacking(tmp_path, monkeypatch):
+    calls = []
+    book = _window_run(monkeypatch, [MINE], calls)
+    assert book("w", tmp_path, NOW) == MINE["id"]
+    assert [c[0] for c in calls] == ["list"]
+
+
+def test_book_window_ignores_a_released_or_ended_own_window(tmp_path, monkeypatch):
+    calls = []
+    rows = [{**MINE, "released": "t"}, {**MINE, "id": "old", "end": NOW.timestamp() - 1}]
+    book = _window_run(monkeypatch, rows, calls)
+    assert book("w", tmp_path, NOW) == "w-menagerie-store-X"
+
+
+def test_book_window_skips_when_another_window_overlaps(tmp_path, monkeypatch):
+    calls = []
+    other = {"id": "tl", "host": "w", "holder": "st-torchlens-", "lead_minutes": 90,
+             "start": NOW.timestamp() + 3600, "end": NOW.timestamp() + 20000}
+    book = _window_run(monkeypatch, [other], calls)
+    assert book("w", tmp_path, NOW) is None
+    assert [c[0] for c in calls] == ["list"]
+    assert "would overlap tl" in (tmp_path / "daily.log").read_text()
+
+
+def test_book_window_ignores_other_hosts_and_released_windows(tmp_path, monkeypatch):
+    calls = []
+    rows = [{"id": "x", "host": "other", "holder": "h", "lead_minutes": 0, "start": NOW.timestamp(),
+             "end": NOW.timestamp() + 9999},
+            {"id": "y", "host": "w", "holder": "h", "lead_minutes": 0, "released": "t",
+             "start": NOW.timestamp(), "end": NOW.timestamp() + 9999}]
+    book = _window_run(monkeypatch, rows, calls)
+    assert book("w", tmp_path, NOW) == "w-menagerie-store-X"
+
+
+def test_booking_failure_is_logged_and_never_raised(tmp_path, monkeypatch):
+    calls = []
+    book = _window_run(monkeypatch, [], calls, fail_add=True)
+    assert book("w", tmp_path, NOW) is None
+    assert "no worker window booked" in (tmp_path / "daily.log").read_text()
+
+
+def test_release_window_is_quiet_on_none_and_on_failure(tmp_path, monkeypatch):
+    calls = []
+    store_box.release_window(None, tmp_path)
+    monkeypatch.setattr(store_box.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or (_ for _ in ()).throw(OSError("x")))
+    store_box.release_window("w1", tmp_path)
+    assert calls[0][1:3] == ["release", "w1"] and "not released" in (tmp_path / "daily.log").read_text()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_daily_books_before_the_batch_and_always_releases(tmp_path, monkeypatch, fail):
+    events = []
+    monkeypatch.setattr(store_box, "job_host", lambda desk: "w")
+    monkeypatch.setattr(store_box, "book_window", lambda host, state: events.append("book") or "wid")
+    monkeypatch.setattr(store_box, "release_window", lambda wid, state: events.append(f"release {wid}"))
+    def batch(*a):
+        events.append("batch")
+        if fail:
+            raise RuntimeError("boom")
+        return 0
+    monkeypatch.setattr(store_box, "daily_batch", batch)
+    if fail:
+        with pytest.raises(RuntimeError):
+            store_box.daily(_daily_args(tmp_path))
+    else:
+        assert store_box.daily(_daily_args(tmp_path)) == 0
+    assert events == ["book", "batch", "release wid"]
+
+
+def test_run_job_declares_a_bounded_runtime_so_admission_uses_the_physical_check(tmp_path, monkeypatch):
+    seen = []
+    def run(cmd, **kw):
+        seen.append(cmd)
+        out = "DONE rc=0" if cmd[:2] == ["run-on", "status"] else "abc123"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr(store_box.subprocess, "run", run)
+    store_box.run_job(tmp_path, "w", "job-1", "true", hours=2)
+    submit = next(c for c in seen if c[:2] == ["run-on", "submit"])
+    assert submit[submit.index("--max-minutes") + 1] == "120"
+    assert submit[submit.index("--memory-gib") + 1] == "2"

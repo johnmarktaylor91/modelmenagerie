@@ -16,8 +16,9 @@ Do not request, read or persist an API key. Semantic Scholar is optional and key
 3. Save the identifying page with `{PIPE} fetch page URL --family FAMILY`, or save its
    abstract and paper with `{PIPE} fetch paper REF`. Retain the returned source and quote.
 4. Write one JSON decision per family in the drafts folder:
-   `{"ref":"arXiv:ID or DOI","title":"exact title","evidence":["SOURCE_SID"],"reason":"identity quote and URL"}`,
+   `{"ref":"arXiv:ID, DOI or supported proceedings URL","title":"exact title","evidence":["SOURCE_SID"],"reason":"identity quote and URL"}`,
    or `{"no_paper":"unpublished_architecture","evidence":["SOURCE_SID"],"reason":"sources searched and conclusion"}`.
+   For a proceedings URL, include its fetched publisher HTML with matching citation_title in evidence.
    A budget stop, API refusal or ambiguity is pending, not evidence that no paper exists.
    Include new fetched source objects in `sources`; `evidence` names existing or attached
    source ids. Copy the exact identifying quote and its URL into `reason`.

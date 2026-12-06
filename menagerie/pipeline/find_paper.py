@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from menagerie.pipeline import (
-    DataLayout, StoreLayout, bib_harvest, fetch, now, read_json, read_json_cached, read_jsonl, write_json,
+    DataLayout, StoreLayout, bib_harvest, fetch, now, proceedings, read_json, read_json_cached, read_jsonl, write_json,
 )
 from menagerie.pipeline.citecheck import api_titles, norm_title
 from menagerie.pipeline import store as store_mod
@@ -193,7 +193,7 @@ def _agree(packet: Packet, ref: str, sid: str | None, title: str | None,
 
 
 def _amend(packet: Packet, citation: Citation, sources: tuple, spot: bool,
-            data: DataLayout, *, verified: str | None = None,
+            data: DataLayout, *, verified: str | None = None, keep: frozenset[str] = frozenset(),
             why: str = "paper find: identifier accepted under agreeing-title rule") -> None:
     known = {s.sid for s in packet.sources}
     added = tuple(s for s in sources if s.sid not in known)
@@ -201,7 +201,8 @@ def _amend(packet: Packet, citation: Citation, sources: tuple, spot: bool,
                           evidence=citation.bib, changed=("citation", "sources"), by=BY)
     amendments = (*packet.amendments, amendment)
     retired = tuple(s.sid for s in packet.sources if s.role in ("paper", "bib")
-                    and s.sid not in citation.bib and s.sid != citation.from_)
+                    and s.sid not in citation.bib and s.sid != citation.from_
+                    and s.sid not in keep)
     if retired:
         amendments += (Amendment(at=now(), why="paper replacement: prior paper evidence excluded",
                                   evidence=retired, changed=("sources",),
@@ -225,8 +226,8 @@ def _one(packet: Packet, store: StoreLayout, data: DataLayout, write: bool) -> d
         return {**row, "status": "no_paper"}
     if bib_harvest.citation_held(packet):
         return {**row, "status": "held"}
-    if packet.citation and (packet.citation.arxiv or packet.citation.doi):
-        return {**row, "status": "complete", "ref": bib_harvest._ref(packet)}  # noqa: SLF001
+    if packet.citation and (packet.citation.arxiv or packet.citation.doi or proceedings.verified_url(packet)):
+        return {**row, "status": "complete", "ref": proceedings.verified_url(packet) or bib_harvest._ref(packet)}  # noqa: SLF001
     agreed = _discover(packet, store, data)
     if len(agreed) != 1:
         return {**row, "status": "needs_2a", "reason": "ambiguous" if agreed else "no_agreement"}
@@ -332,7 +333,7 @@ def _dossier_one(packet: Packet, store: StoreLayout, data: DataLayout,
         return {"family": packet.family, "status": "no_paper"}
     if bib_harvest.citation_held(packet):
         return result
-    if packet.citation and (packet.citation.arxiv or packet.citation.doi):
+    if packet.citation and (packet.citation.arxiv or packet.citation.doi or proceedings.verified_url(packet)):
         return {"family": packet.family, "status": "complete"}
     for value in values:
         if not _dossier_confirmed(packet, value):
@@ -417,7 +418,7 @@ def harvest_inputs(packet: Packet) -> str:
     the spot-check hold. Any change to them makes the packet due again at once."""
 
     held = bib_harvest.held_sources(packet)
-    body = {"ref": bib_harvest._ref(packet),  # noqa: SLF001
+    body = {"ref": proceedings.verified_url(packet) or bib_harvest._ref(packet),  # noqa: SLF001
             "citation": to_dict(packet.citation) if packet.citation else None,
             "papers": sorted([s.sid, s.url or ""] for s in packet.sources
                              if s.role == "paper" and s.sid not in held),
@@ -492,6 +493,7 @@ def brief(batch: Mapping[str, Any], *, data: DataLayout, lane_dir: Path) -> str:
     items = batch["families"]
     if len(items) > BATCH_SIZE:
         raise RecordError("paper-only batch exceeds 15 families")
+    StoreLayout.from_env()  # a brief written without the store would fail on its first fetch
     command = _pipeline_command(data, lane_dir / "drafts")
     prompt = PROMPT.read_text(encoding="utf-8").replace("{PIPE}", command)
     entries = [f"{item['family']}: {data.packet(item['family'])}" for item in items]
@@ -525,10 +527,17 @@ def apply(family: str, decision: Mapping[str, Any], *, data: DataLayout,
         title = str(decision.get("title") or "").strip()
         if not title:
             raise RecordError("paper decision requires the exact title")
-        hit = _agree(packet, str(ref), evidence[0], title, store, data)
+        publisher = not (fetch._arxiv_id(str(ref)) or fetch._doi(str(ref)))
+        if publisher:
+            hit = proceedings.agree(packet, str(ref), title, evidence, store=store, data=data)
+        else:
+            hit = _agree(packet, str(ref), evidence[0], title, store, data)
         if hit is None:
             raise RecordError("paper decision has no agreeing-title evidence")
-        _amend(packet, *hit, data, verified=reason)
+        attached = frozenset(str(raw.get("sid")) for raw in decision.get("sources") or ())
+        _amend(packet, *hit, data, verified=reason, keep=attached,
+               why="paper apply: publisher page title verified" if publisher else
+                   "paper apply: identifier accepted under agreeing-title rule")
         return {"family": family, "status": "found"}
     return _no_paper(packet, decision, evidence, reason, data)
 

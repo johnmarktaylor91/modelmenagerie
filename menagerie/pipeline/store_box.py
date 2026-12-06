@@ -272,7 +272,9 @@ def run_job(repo: Path, host: str, job: str, command: str, *, pull: str = "outpu
     # whole data tree past the registry's sparse_exclude
     subprocess.run(["run-on", "submit", "--admit-wait", "3600", "--project", "menagerie", "--host", host,
                     "--os", "linux", "--no-fallback", "--full", "--ref", ref, "--cpus", "1", "--memory-gib",
-                    str(memory_gib), "--job", job, "--pull", pull, "--", "env",
+                    # --max-minutes: a bounded Linux job passes admission's physical-memory check
+                    # beside the runners' pledges (an unbounded one needs every pledge to fit)
+                    str(memory_gib), "--max-minutes", str(int(hours * 60)), "--job", job, "--pull", pull, "--", "env",
                     f"MENAGERIE_MEMORY_GB={memory_gib}", "MENAGERIE_CPUS=1", "bash", "-c", command],
                    cwd=repo, check=True, capture_output=True, text=True)
     last = ""
@@ -331,6 +333,77 @@ def unfinished(repo: Path) -> list[str]:
                   if p.stat().st_mtime > cutoff)
 
 
+# --- the batch's own reserved worker window --------------------------------------------------
+# run-on refuses the 1 CPU / 2 GiB jobs while Menagerie's standing runners hold the worker's memory
+# (decisions.md 2026-12-04). Before the first submit the daily books a worker window for the three
+# job names (``menagerie-storebox-daily-*``, ``-finish-*`` and ``menagerie-storetrim-*``): the
+# worker-window tick (every 5 minutes) asks the largest standing claims to yield, the runners drain,
+# and the holder's jobs are admitted. A failure to book or release never stops the batch.
+WINDOW_HOLDER = "menagerie-store"
+WINDOW_HOURS = 3.0  # drain wait + seal + collector + full restore + finish + trim (2 Dec: about 35 min)
+WINDOW_START_DELAY_MIN = 10  # the window opens shortly after the booking; the lead covers the gap
+WINDOW_LEAD_MIN = 15  # above the 5-minute tick, so the first yield requests go out on the next pass
+WINDOW_MEMORY_GIB = 2
+WINDOW_BIN = Path.home() / "desk/bin/worker-window"
+
+
+def window_register() -> list[dict]:
+    done = subprocess.run([str(WINDOW_BIN), "list", "--json"], check=True, capture_output=True, text=True)
+    return json.loads(done.stdout)["windows"]
+
+
+def live_window(rows: list[dict], host: str, holder: str, now: float) -> dict | None:
+    """The holder's own window on ``host`` that is neither released nor over (a retry reuses it)."""
+    return next((r for r in rows if r["host"] == host and r["holder"] == holder
+                 and not r.get("released") and r["end"] > now), None)
+
+
+def window_clash(rows: list[dict], host: str, holder: str, start: float, end: float) -> dict | None:
+    """Another holder's live window on ``host`` that overlaps ``start..end`` (its lead included)."""
+    return next((r for r in rows if r["host"] == host and r["holder"] != holder and not r.get("released")
+                 and r["start"] - r.get("lead_minutes", 60) * 60 < end and r["end"] > start), None)
+
+
+def book_window(host: str, state: Path, now: dt.datetime | None = None) -> str | None:
+    """Reserve (or reuse) this batch's worker window; its id, or None when none is held."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        rows = window_register()
+        mine = live_window(rows, host, WINDOW_HOLDER, now.timestamp())
+        if mine:
+            log(f"reusing worker window {mine['id']}", state)
+            return mine["id"]
+        start = now + dt.timedelta(minutes=WINDOW_START_DELAY_MIN)
+        clash = window_clash(rows, host, WINDOW_HOLDER, start.timestamp(),
+                             (start + dt.timedelta(hours=WINDOW_HOURS)).timestamp())
+        if clash:
+            log(f"no worker window booked: it would overlap {clash['id']}; submitting plainly", state)
+            return None
+        done = subprocess.run(
+            [str(WINDOW_BIN), "add", "--host", host, "--start", start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "--hours", f"{WINDOW_HOURS:g}", "--memory-gib", str(WINDOW_MEMORY_GIB), "--cpus", "1",
+             "--holder", WINDOW_HOLDER, "--project", "menagerie", "--lead-minutes", str(WINDOW_LEAD_MIN),
+             "--note", "store-box daily batch (store_box.book_window)"],
+            check=True, capture_output=True, text=True)
+        window_id = done.stdout.split()[0]
+        log(f"booked worker window {window_id}", state)
+        return window_id
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        log(f"no worker window booked ({type(exc).__name__}: {str(exc)[:160]}); submitting plainly", state)
+        return None
+
+
+def release_window(window_id: str | None, state: Path) -> None:
+    if not window_id:
+        return
+    try:
+        subprocess.run([str(WINDOW_BIN), "release", window_id, "--why", "store-box daily batch finished"],
+                       check=True, capture_output=True, text=True)
+        log(f"released worker window {window_id}", state)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"worker window {window_id} not released ({exc}); its tick ends it", state)
+
+
 def daily(args: argparse.Namespace) -> int:
     repo, desk = Path(args.repo), Path(args.desk)
     state = repo / "outputs" / "store-box-daily"
@@ -338,39 +411,47 @@ def daily(args: argparse.Namespace) -> int:
     with (state / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         host = job_host(desk)
-        today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M")
-        finish_args = [f"{b}={r['snapshot']}@{r['verified_at']}"
-                       for b in unfinished(repo) if (r := receipt(repo, b))]
-        build_args = ["--host", host, "--date", today, "--floor-gb", str(args.floor_gb), "--build"]
-        build_args += [x for b in finish_args for x in ("--finish", b)]
-        out = run_worker(repo, host, f"menagerie-storebox-daily-{today}", build_args)
-        summary = json.loads((out / "summary.json").read_text())
-        log(f"listed {summary['blobs']} blobs, {summary['new_blobs']} new, sealed "
-            f"{[s['batch'] for s in summary['sealed']]}, {summary['waiting']} waiting, "
-            f"{len(summary.get('oversize_local', []))} over the archive cap kept local", state)
-        batches = [s["batch"] for s in summary["sealed"]]
-        got = wait_collected(repo, batches, args.wait_hours, state)
-        if len(got) < len(batches):
-            log(f"collector did not archive {sorted(set(batches) - set(got))} in time; listing kept back", state)
-            trim_gate(batches, got, state)  # logs the refusal: nothing is trimmed today
-            return 1
-        # An older unfinished batch the collector verified while this run waited is finished with today's.
-        pending = summary.get("pending", batches)  # today's batches and any older unfinished
-        got = {**got, **{b: r for b in pending if b not in got and (r := receipt(repo, b))}}
-        if got:
-            done = [f"{b}={r['snapshot']}@{r['verified_at']}" for b, r in got.items()]
-            run_worker(repo, host, f"menagerie-storebox-finish-{today}",
-                       ["--host", host, "--date", today, "--floor-gb", str(args.floor_gb)]
-                       + [x for b in done for x in ("--finish", b)])
-            log(f"finished {sorted(got)} on the worker (restores deleted, markers written)", state)
-        dest = install_listing(desk, host, out / "listing.json")
-        log(f"installed live listing {dest.name} (listed {summary['listed_at']}); "
-            f"{summary['waiting']} blobs wait for a later batch", state)
-        ssh = args.ssh or f"{host}-hub"
-        verified = {**got, **marked(ssh, [b for b in pending if b not in got])}
-        trimmed = trim(repo, host, today, ssh, state) \
-            if args.trim and trim_gate(pending, verified, state) else 0
-        return 0 if summary["waiting"] == 0 and trimmed == 0 else 1
+        window_id = book_window(host, state)
+        try:
+            return daily_batch(args, repo, desk, state, host)
+        finally:
+            release_window(window_id, state)
+
+
+def daily_batch(args: argparse.Namespace, repo: Path, desk: Path, state: Path, host: str) -> int:
+    today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M")
+    finish_args = [f"{b}={r['snapshot']}@{r['verified_at']}"
+                   for b in unfinished(repo) if (r := receipt(repo, b))]
+    build_args = ["--host", host, "--date", today, "--floor-gb", str(args.floor_gb), "--build"]
+    build_args += [x for b in finish_args for x in ("--finish", b)]
+    out = run_worker(repo, host, f"menagerie-storebox-daily-{today}", build_args)
+    summary = json.loads((out / "summary.json").read_text())
+    log(f"listed {summary['blobs']} blobs, {summary['new_blobs']} new, sealed "
+        f"{[s['batch'] for s in summary['sealed']]}, {summary['waiting']} waiting, "
+        f"{len(summary.get('oversize_local', []))} over the archive cap kept local", state)
+    batches = [s["batch"] for s in summary["sealed"]]
+    got = wait_collected(repo, batches, args.wait_hours, state)
+    if len(got) < len(batches):
+        log(f"collector did not archive {sorted(set(batches) - set(got))} in time; listing kept back", state)
+        trim_gate(batches, got, state)  # logs the refusal: nothing is trimmed today
+        return 1
+    # An older unfinished batch the collector verified while this run waited is finished with today's.
+    pending = summary.get("pending", batches)  # today's batches and any older unfinished
+    got = {**got, **{b: r for b in pending if b not in got and (r := receipt(repo, b))}}
+    if got:
+        done = [f"{b}={r['snapshot']}@{r['verified_at']}" for b, r in got.items()]
+        run_worker(repo, host, f"menagerie-storebox-finish-{today}",
+                   ["--host", host, "--date", today, "--floor-gb", str(args.floor_gb)]
+                   + [x for b in done for x in ("--finish", b)])
+        log(f"finished {sorted(got)} on the worker (restores deleted, markers written)", state)
+    dest = install_listing(desk, host, out / "listing.json")
+    log(f"installed live listing {dest.name} (listed {summary['listed_at']}); "
+        f"{summary['waiting']} blobs wait for a later batch", state)
+    ssh = args.ssh or f"{host}-hub"
+    verified = {**got, **marked(ssh, [b for b in pending if b not in got])}
+    trimmed = trim(repo, host, today, ssh, state) \
+        if args.trim and trim_gate(pending, verified, state) else 0
+    return 0 if summary["waiting"] == 0 and trimmed == 0 else 1
 
 
 # --- hub side: the store trim after a verified batch ------------------------------------------

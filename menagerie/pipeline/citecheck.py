@@ -42,7 +42,9 @@ DOCUMENT_TYPES = ("application/pdf", "text/html", "application/xhtml", "applicat
 def norm_title(title: str) -> str:
     """Lower-case words of letters and digits: the title comparison of the rung 0 path."""
 
-    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    # Bibliographic records attach or separate a terminal version number (Metric3Dv2).
+    words = re.sub(r"(?<=[a-z0-9])v(?=\d+\b)", " v", title.lower())
+    return re.sub(r"[^a-z0-9]+", " ", words.replace("\u00d7", "x")).strip()
 
 
 def bare(text: str) -> str:

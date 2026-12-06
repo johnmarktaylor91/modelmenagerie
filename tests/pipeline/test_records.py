@@ -455,6 +455,8 @@ def test_every_verb_parses_and_dispatches(monkeypatch: pytest.MonkeyPatch,
     decision.write_text(json.dumps({"no_paper": "heterogeneous_members", "evidence": ["s1"],
                                     "reason": "distinct papers per member"}), encoding="utf-8")
     argv["paper apply"] = ["paper", "apply", "f-example", str(decision)]
+    argv["family split"] = ["family", "split", "f-example", str(decision)]
+    argv["family merge"] = ["family", "merge", "f-donor", "f-canonical"]
     assert set(argv) == set(cli.HANDLERS)
     for verb, args in argv.items():
         assert parser.parse_args(args).verb == verb

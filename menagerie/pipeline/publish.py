@@ -36,6 +36,7 @@ from menagerie.pipeline import (
     bib_harvest,
     describe_text,
     paper_check,
+    member_metadata,
     publish_names,
     standin,
     trace_metrics,
@@ -161,10 +162,15 @@ def export_site(*, data: DataLayout, out_dir: Path, ids: Sequence[str] | None = 
     standins = standin.known(models.values(), (r for rs in rows_by_id.values() for r in rs),
                              data=data)
 
+    judged = standin.reviewed(data)
+
     def current(model: ModelRecord) -> Current | str:
         hit = standin.detect(model, standins)
         if hit is not None:
             return f"gave up: standin ({hit[1]})"
+        mismatch = standin.identity(model, data)
+        if mismatch and mismatch[0] == standin.IDENTITY_BLOCKING and model.id not in judged:
+            return f"gave up: standin ({mismatch[1]})"
         return _current(model, rows_by_id.get(model.id, []), tl=tl, renderer=renderer,
                         accept_pins=accept_pins)
 
@@ -193,6 +199,7 @@ def export_site(*, data: DataLayout, out_dir: Path, ids: Sequence[str] | None = 
     records, hidden = drop_hidden(records) if shown_only else (records, Counter())
     publish_index.mark_diagrams(records)
     publish_index.mark_shared_summaries(records)
+    metadata_checks = member_metadata.annotate(records, models, context.member_papers, by_stable_id)
     selected = {r["stable_id"]: selected[r["stable_id"]] for r in records}
     listed = publish_index.roster_index(
         roster_rows, models=models, exported=set(selected), packets=context.packets,
@@ -210,6 +217,7 @@ def export_site(*, data: DataLayout, out_dir: Path, ids: Sequence[str] | None = 
                               dropped_hidden=dict(sorted(hidden.items())))
     funnel["catalog_entries"] = len(records) + len(listed)
     manifest["counts"].update(version_counts(records))
+    manifest["metadata_checks"] = metadata_checks
     # Null when no store was there to check against (``MENAGERIE_STORE`` unset).
     manifest["counts"]["dropped_missing_blob"] = None if missing_blobs is None else len(
         {row["stable_id"] for row in missing_blobs if row["action"] == "dropped_record"})
@@ -448,6 +456,8 @@ class _Context:
     packets: Mapping[str, Packet]
     describes: Mapping[str, DescribeRecord]
     citations: Mapping[str, CitationLine]
+    member_papers: Mapping[str, Sequence[member_metadata.MemberPaper]]
+    library_licenses: Mapping[tuple[str, str], str]
     blob_bytes: Mapping[str, int]
     store: StoreLayout | None
 
@@ -473,7 +483,9 @@ class _Context:
             store = StoreLayout.from_env()
         except RecordError:
             store = None
-        return cls(data, roster, packets, describes, citations, blob_bytes, store)
+        return cls(data, roster, packets, describes, citations,
+                   member_metadata.papers(data.root / "member-papers.jsonl"),
+                   member_metadata.library_licenses(packets), blob_bytes, store)
 
 
 def assign_slugs(models: Iterable[ModelRecord]) -> dict[str, str]:
@@ -603,6 +615,16 @@ def site_record(model: ModelRecord, current: Current, *, slug: str, context: _Co
     describe = context.describes.get(model.family) or DescribeRecord(family=model.family,
                                                                      by="none")
     roster_row = context.roster.get(model.id)
+    member_paper = member_metadata.match(model, context.member_papers)
+    description = _describe_fields(model, describe)
+    if member_paper and member_paper.member_fact:
+        existing_note = description["member_note"]
+        description["member_note"] = " ".join(filter(None, (member_paper.member_fact, existing_note)))
+        if member_paper.summary_subject:
+            description.update(tagline=member_paper.member_fact, main_contribution=None, labs=[])
+            if description["summary_markdown"]:
+                description["summary_markdown"] = (f"**Background on {member_paper.summary_subject}.**\n\n"
+                                                   + description["summary_markdown"])
     return {
         "stable_id": model.id,
         "slug": slug,
@@ -612,7 +634,7 @@ def site_record(model: ModelRecord, current: Current, *, slug: str, context: _Co
         "domain": describe.domain or (roster_row.domain if roster_row else None) or "unknown",
         "zoo": publish_names.bare_zoo(model.zoo),
         "source_zoo": publish_names.bare_zoo(_library_label(packet) or model.zoo),
-        "source_license": _license(model, packet),
+        "source_license": _license(model, packet, context.library_licenses),
         "source_url": _source_url(model, packet),
         "paper_url": _paper_url(packet),
         "render_status": "rendered",
@@ -625,7 +647,8 @@ def site_record(model: ModelRecord, current: Current, *, slug: str, context: _Co
         **_trace_fields(model, current, context, default=default),
         **_paper_fields(model, packet, context),
         **_era_fields(packet, roster_row),
-        **_describe_fields(model, describe),
+        **description,
+        **(_member_paper_fields(model, member_paper) if member_paper else {}),
         "trace_stats": trace_metrics.flagship(trace_metrics.summary(current.trace, context.store)),
     }
 
@@ -713,7 +736,7 @@ def _citation(packet: Packet | None) -> Citation | None:
 
 
 def _era_fields(packet: Packet | None, roster_row: RosterRow | None) -> dict[str, Any]:
-    """The roster's June ``era``, and ``year`` from it when it is a four-digit year and no
+    """The roster's June ``era``, and ``year`` from it when it is a valid year or date and no
     citation gives one (``year_source`` says which)."""
 
     era = roster_row.era if roster_row else None
@@ -721,7 +744,7 @@ def _era_fields(packet: Packet | None, roster_row: RosterRow | None) -> dict[str
     cited = citecheck.year_of(citation.first_public) if citation else None
     if cited is not None:
         return {"era": era, "year": cited, "year_source": "citation"}
-    june = int(era) if era and re.fullmatch(r"\d{4}", era) else None
+    june = citecheck.year_of(era)
     return {"era": era, "year": june, "year_source": "june_era" if june else None}
 
 
@@ -783,27 +806,52 @@ def _source_url(model: ModelRecord, packet: Packet | None) -> str | None:
     return None
 
 
-def _license(model: ModelRecord, packet: Packet | None) -> str:
-    """Return the SPDX of the model's first code source's license, else of any other code or
-    library source, else unknown. A paper's license (the arXiv distribution license, an
-    open-access CC license) says nothing about the code, so it is never the source license."""
-
+def _license(model: ModelRecord, packet: Packet | None,
+             known: Mapping[tuple[str, str], str] | None = None) -> str:
+    """A license must apply to the code linked on this page, or its exact library release."""
     sources = _sources(packet)
-    licenses = [s for s in sources.values() if s.role == "license" and s.spdx
-                and (s.of not in sources or sources[s.of].role != "paper")]
-    first_code = next(iter(_code_order(model, packet)), None)
-    chosen = next((s for s in licenses if s.of == first_code), licenses[0] if licenses else None)
-    return chosen.spdx if chosen else "unknown"
+    first = next(iter(_code_order(model, packet)), None)
+    target = sources.get(first)
+    if not target:
+        return "unknown"
+    reviewed = member_metadata.classic_license(model, target)
+    if reviewed:
+        return reviewed
+    key = member_metadata.library_key(target)
+    values = {s.spdx for s in sources.values() if s.role == "license" and s.spdx and
+              (s.of == first or (key and s.of in sources and
+                                 member_metadata.library_key(sources[s.of]) == key))}
+    if values:
+        return next(iter(values)) if len(values) == 1 else "unknown"
+    return (known or {}).get(key, "unknown") if key else "unknown"
+
+
+def _member_paper_fields(model: ModelRecord, paper: member_metadata.MemberPaper) -> dict[str, Any]:
+    citation = paper.citation
+    return {
+        "paper_title": citation.title, "paper_url": paper.url,
+        "authors": publish_names.author_names(citation.authors), "venue": citation.venue,
+        "year": citecheck.year_of(citation.first_public), "year_source": "citation",
+        "bibtex": _format_bibtex(model, citation),
+        "citations": {"count": paper.count, "as_of": paper.as_of},
+    }
 
 
 def _paper_url(packet: Packet | None) -> str | None:
+    from menagerie.pipeline.proceedings import verified_url
+
     citation = _citation(packet)
     if citation and citation.arxiv:
         return f"https://arxiv.org/abs/{citation.arxiv}"
     if citation and citation.doi:
         return f"https://doi.org/{citation.doi}"
     held = bib_harvest.held_sources(packet) if packet else frozenset()
-    paper = next((s for s in _sources(packet).values() if s.role == "paper"
+    sources = _sources(packet)
+    cited_source = sources.get(citation.from_) if citation else None
+    if cited_source and cited_source.sid not in held and (
+            cited_source.role == "paper" or verified_url(packet)):
+        return cited_source.url
+    paper = next((s for s in sources.values() if s.role == "paper"
                   and s.sid not in held), None)
     return paper.url if paper else None
 
@@ -830,6 +878,10 @@ def _bibtex(model: ModelRecord, packet: Packet | None, context: _Context) -> str
         saved = bib_harvest._saved_text(bib.blob, context.store)  # noqa: SLF001
         if saved is not None:
             return saved.strip()
+    return _format_bibtex(model, citation)
+
+
+def _format_bibtex(model: ModelRecord, citation: Citation) -> str:
     fields = {
         "title": citation.title,
         "author": " and ".join(citation.authors) or None,

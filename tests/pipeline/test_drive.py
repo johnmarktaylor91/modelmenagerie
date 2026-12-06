@@ -694,12 +694,41 @@ def test_a_refused_lab_hands_the_lane_on_and_none_queues_it(
         drive.launch_first("2a", roles, brief, label="strict", queue=False)
 
 
+def test_a_routed_google_main_seat_takes_the_2b_lane_after_the_claude_seat_refuses(
+        data: DataLayout, tools: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plans = {"model-default": {"harness": "claude", "model": "m-claude", "effort": "high"},
+             "model-implementation": {"harness": "antigravity", "model": "g-neon",
+                                      "effort": "high", "edits": True}}
+    _fake(tools / "bin", "role", f"print(json.dumps({plans!r}[sys.argv[2]]))")
+    agy = _fake(tools / "bin", "agy-bg.sh", "print('FLEET_RUN_STARTED run_id=agy-2')")
+    monkeypatch.setenv("MENAGERIE_AGY_BG", str(agy))
+    monkeypatch.setenv("CLAUDE_FULL", "1")
+    _fake(tools / "tools", "lane_admission.py",
+          "import os\nif os.environ.get('CLAUDE_FULL'):\n    sys.exit(75)\n"
+          "print('CLAUDE_ACCOUNT=acct-a')")
+    folder = tmp_path / "lane"
+    folder.mkdir()
+    brief = folder / "BRIEF.md"
+    brief.write_text(f"Write `{folder}/BRIEF.result.md`.\n")
+    run = drive.launch_first("2b", ("model-default", "model-implementation",
+                                    admission.THIRD_LAB_IMPLEMENT), brief, label="routed",
+                             network_ok=(admission.THIRD_LAB_IMPLEMENT,))
+    assert run == "agy-2"
+    lease = json.loads((tmp_path / "work" / "leases" / "routed.json").read_text())
+    assert (lease["role"], lease["harness"], lease["web"]) == (
+        "model-implementation", "antigravity", True)
+    assert admission.lab_of("model-default") == "claude"
+    assert admission.lab_of("model-implementation") == "antigravity"
+
+
 def test_google_lanes_review_read_only_and_implement_only_last(
         data: DataLayout, tools: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     plans = {"model-review-third-lab-plan": {"harness": "antigravity", "model": "g-pro",
                                              "effort": "high", "edits": False},
              "model-implementation-third-lab": {"harness": "antigravity", "model": "g-pro",
-                                                "effort": "high", "edits": True}}
+                                                "effort": "high", "edits": True},
+             "model-implementation": {"harness": "antigravity", "model": "g-neon",
+                                      "effort": "high", "edits": True}}
     _fake(tools / "bin", "role", f"print(json.dumps({plans!r}[sys.argv[2]]))")
     agy = _fake(tools / "bin", "agy-bg.sh", "print('FLEET_RUN_STARTED run_id=agy-1')")
     monkeypatch.setenv("MENAGERIE_AGY_BG", str(agy))
@@ -709,11 +738,18 @@ def test_google_lanes_review_read_only_and_implement_only_last(
     brief.write_text(f"Write `{folder}/out/c01.json`, then `{folder}/BRIEF.result.md`.\n")
     with pytest.raises(drive.RecordError, match="only after both main labs"):
         drive.launch("2b", "model-implementation-third-lab", brief, label="impl")
+    # a main role routed to the Google seat is a main lab: it launches with the third-lab handling
+    assert drive.launch("2b", "model-implementation", brief, label="impl-main") == "agy-1"
+    main = json.loads((tmp_path / "work" / "leases" / "impl-main.json").read_text())
+    assert main["harness"] == "antigravity" and main["web"] is True
+    prompt = Path(_calls(tools / "bin" / "agy-bg.sh.calls")[-1][1]).read_text()
+    assert "Scope:" in prompt and "Stop when:" in prompt  # the tri-lab seat guard's two lines
+    assert admission.lab_of("model-implementation") == "antigravity"
     with pytest.raises(drive.RecordError, match="does not run on the Google seat"):
         drive.launch("2a", "model-review-third-lab-plan", brief, label="research")
     assert drive.launch("review", "model-review-third-lab-plan", brief, keys=["m1"],
                         parent="p-2", label="gemini-review") == "agy-1"
-    (call,) = _calls(tools / "bin" / "agy-bg.sh.calls")
+    *_, call = _calls(tools / "bin" / "agy-bg.sh.calls")  # the main-role 2b launch came first
     assert call[call.index("--role") + 1] == "model-review-third-lab-plan"
     assert call[call.index("--cd") + 1] == str(folder)
     assert "This seat cannot write files" in Path(call[1]).read_text()
@@ -757,7 +793,7 @@ def test_google_lanes_need_the_fresh_gemini_gate_and_can_answer_in_blocks(
         drive.launch("review", "model-review-third-lab-plan", brief, label="g-1", answer="blocks")
     assert drive.launch("review", "model-review-third-lab-plan", brief, label="g-1",
                         lab="antigravity", answer="blocks", ids=["c01", "c02"]) == "agy-2"
-    (call,) = _calls(tools / "bin" / "agy-bg.sh.calls")
+    *_, call = _calls(tools / "bin" / "agy-bg.sh.calls")  # the main-role 2b launch came first
     prompt = Path(call[1]).read_text()
     assert "one block per item" in prompt and '{"files"' not in prompt
     lease = json.loads((tmp_path / "work" / "leases" / "g-1.json").read_text())
@@ -1286,3 +1322,14 @@ def test_a_confirm_only_seat_confirms_a_fabrication_but_never_settles_a_row(data
     yes = dataclasses.replace(no, verdict="fabrication")
     _ledger(data, _forward(trace), trace, render, first, yes)
     assert _step(data) == "2b"
+
+
+def test_split_family_with_validated_trace_reenters_research(data):
+    packet = read_json(Packet, data.packet("f-resnet"))
+    _ledger(data, *_rows())
+    write_json(dataclasses.replace(packet, by="family-split",
+                                   members=tuple(m for m in packet.members if m.id == "m8839")),
+               data.packet("f-resnet"))
+    assert drive.next_steps(["m8839"], data=data)[0]["step"] == "2a"
+    write_json(packet, data.packet("f-resnet"))
+    assert drive.next_steps(["m8839"], data=data)[0]["step"] != "2a"

@@ -146,7 +146,9 @@ def test_export_bibtex_uses_only_citation_bib(roots):
 def test_classics_correction_is_family_specific():
     url, title = harvest.classic_paper('menagerie.classics.gnot', 'build_gnot', family='f-gino')
     assert url.endswith('2309.00583') and title.startswith('Geometry-Informed')
-    assert len(harvest._classic_papers()) == 8
+    # The corrections file grows as repair passes land (8 rows in October, 28 on 4 Dec 2026), so
+    # check that it loads and still holds the October rows rather than pinning its size.
+    assert len(harvest._classic_papers()) >= 8
 
 def test_shim_arguments_are_keyless(monkeypatch):
     calls = []
@@ -161,8 +163,9 @@ def test_shim_arguments_are_keyless(monkeypatch):
     with pytest.raises(fetch.FetchError, match='credential'):
         fetch._openalex('https://api.openalex.org/works?api_key=sentinel')
 
-def test_paper_batches_and_brief_are_bounded(roots):
-    data, _ = roots
+def test_paper_batches_and_brief_are_bounded(roots, monkeypatch):
+    data, store = roots
+    monkeypatch.setenv('MENAGERIE_STORE', str(store.root))
     families = [f'f-example{i}' for i in range(16)]
     for family in families:
         write_json(packet(family), data.packet(family))
@@ -170,6 +173,10 @@ def test_paper_batches_and_brief_are_bounded(roots):
     assert [len(b['families']) for b in batches] == [15, 1]
     text = find_paper.brief(batches[1], data=data, lane_dir=data.root / 'lane')
     assert '3 minutes and 10 tool calls' in text and '$0.00' in text
+    assert f'MENAGERIE_STORE={store.root}' in text
+    monkeypatch.delenv('MENAGERIE_STORE')
+    with pytest.raises(RecordError, match='MENAGERIE_STORE'):
+        find_paper.brief(batches[1], data=data, lane_dir=data.root / 'lane')
 
 
 def test_missing_bibtex_falls_back_to_citation(roots):
@@ -361,3 +368,68 @@ def test_a_harvest_without_write_lists_due_packets_and_writes_nothing(roots, mon
         {'family': 'f-a', 'status': 'due', 'ref': REF}]
     assert data.packet('f-a').read_bytes() == before and not store.root.exists()
     assert sorted(p.name for p in data.root.rglob('*') if p.is_file()) == ['f-a.json']
+
+
+def test_first_public_counts_the_arxiv_id_month_and_keeps_a_precise_date_in_it():
+    venue = {'openalex': {'publication_date': '2023-10-01'}}
+    assert bib_harvest._first_public(venue, ['openalex'], '2211.12735') == '2022-11'
+    assert bib_harvest._first_public(venue, ['openalex'], None) == '2023-10-01'
+    precise = {'s2': {'publicationDate': '2021-03-27'}}
+    assert bib_harvest._first_public(precise, ['s2'], '2103.14899') == '2021-03-27'
+    assert bib_harvest._first_public({}, [], 'cs/0701001') is None
+    assert bib_harvest._first_public({}, [], '2213.00001') is None
+
+
+def test_title_comparison_treats_the_multiplication_sign_as_x():
+    from menagerie.pipeline.citecheck import norm_title
+    assert norm_title('Scaling Up Your Kernels to 31\u00d731') == norm_title('Scaling up your kernels to 31x31')
+
+
+def test_amend_keeps_the_text_a_decision_attached_but_retires_older_paper_sources(roots):
+    data, _ = roots
+    old = Source(sid='s2', role='paper', url='https://arxiv.org/abs/2001.00001')
+    fresh = Source(sid='pdf-1', role='paper', url='https://arxiv.org/pdf/2103.14899')
+    write_json(packet(sources=(*packet().sources, old, fresh)), data.packet('f-example'))
+    cite = Citation(title=TITLE, arxiv='2103.14899', bib=('b1',), from_='s1')
+    find_paper._amend(read_json(Packet, data.packet('f-example')), cite, (Source(sid='b1', role='bib', api='openalex', blob='a' * 64),), False, data, keep=frozenset({'pdf-1'}))
+    got = read_json(Packet, data.packet('f-example'))
+    assert bib_harvest.held_sources(got) == {'s2'}
+
+
+@pytest.mark.parametrize("ref,title,indexed,accepted", [
+    ("https://proceedings.mlr.press/v1/model.html", TITLE, True, True),
+    ("https://proceedings.mlr.press/v1/model.html", "Another title", True, False),
+    ("https://proceedings.mlr.press/v1/model.html", TITLE, False, False),
+    ("https://proceedings.mlr.press.example.com/model", TITLE, True, False),
+])
+def test_proceedings_apply_requires_publisher_html(roots, tmp_path, ref, title, indexed, accepted):
+    from menagerie.pipeline import store as blobs
+    data, store = roots
+    path = data.packet("f-example")
+    write_json(packet(), path)
+    html = tmp_path / "publisher.html"
+    html.write_text(f'<meta name="citation_title" content="{TITLE}">')
+    saved = blobs.put(html, store=store, data=data, mime="text/html", license_class="third-party",
+                      url=ref if indexed else "https://example.org/unrelated")
+    decision = {"ref": ref, "title": title, "evidence": ["publisher"], "reason": "matched README",
+                "sources": [{"sid": "publisher", "role": "page", "blob": saved.sha256, "url": ref}]}
+    if accepted:
+        find_paper.apply("f-example", decision, store=store, data=data)
+        updated = read_json(Packet, path)
+        assert updated.citation.title == TITLE and publish._paper_url(updated) == ref
+        assert find_paper._one(updated, store, data, False)["ref"] == ref
+        assert find_paper._dossier_one(updated, store, data, False, [])["status"] == "complete"
+        from menagerie.pipeline.packet import _check_citation
+        errors = []
+        _check_citation(updated, errors)
+        assert errors == []
+    else:
+        before = path.read_bytes()
+        with pytest.raises(RecordError):
+            find_paper.apply("f-example", decision, store=store, data=data)
+        assert path.read_bytes() == before
+
+
+def test_version_suffix_spacing_preserves_version_number():
+    assert find_paper.norm_title("Metric3Dv2") == find_paper.norm_title("Metric3D v2")
+    assert find_paper.norm_title("Metric3Dv2") != find_paper.norm_title("Metric3D v1")

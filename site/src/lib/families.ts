@@ -127,6 +127,20 @@ export function listFamilyPages(): Family[] {
     .sort((left, right) => right.members.length - left.members.length || left.name.localeCompare(right.name));
 }
 
+/** Preserve links to published group pages after their architectures were separated. */
+export function historicalFamilyPages(): Family[] {
+  const groups = [
+    { slug: "ssl-head", name: "Self-supervised learning heads",
+      ids: ["m199", "m197", "m196", "m548", "m724", "m2842", "m1789", "m2955", "m2956", "m3293", "m3334", "m1839", "m1838", "m3096", "m1689"] },
+    { slug: "sb3-policy", name: "Stable-Baselines3 policies",
+      ids: ["m9038", "m9039", "m9037", "m9032", "m9029", "m9033"] },
+  ];
+  return groups.map(({ slug, name, ids }) => ({
+    slug, name, displayName: name, paper: null, summary: null,
+    members: getAllModels().filter((model) => ids.includes(model.stable_id)).sort(compareBySize),
+  }));
+}
+
 /** The family a model belongs to, or null. */
 export function getFamilyOf(model: ModelRecord): Family | null {
   familiesByName ??= new Map([...loadFamilies().values()].map((family) => [family.name, family]));

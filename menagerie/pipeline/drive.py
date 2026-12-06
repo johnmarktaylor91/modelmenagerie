@@ -846,6 +846,8 @@ def _step(model_id: str, files: _Files) -> tuple[str, str]:
     family = record.family if record else files.family_of(model_id)
     packet = files.packet(family) if family else None
     rows = files.rows.get(model_id, [])
+    if packet and packet.by == "family-split" and packet.members[0].id == model_id:
+        return "2a", f"research the new family {packet.family}"
     early = _research_step(record, packet, rows)
     if early is not None and not kept_draft_traced(record, rows, tl=files.tl):
         if early[0] == "2b" and _dropped(model_id, packet):

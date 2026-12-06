@@ -29,6 +29,8 @@ import os
 import re
 import resource
 import shutil
+import sys
+import threading
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -145,10 +147,22 @@ def webp_size(path: Path) -> tuple[int, int] | None:
 # --- One SVG: sizes and rasters (runs in a worker process) -----------------------------------
 
 
+def _watch_resident_memory(cap_bytes: int) -> None:
+    """Darwin rejects the raster workers' GiB-sized RLIMIT_DATA limits."""
+    import psutil
+
+    process = psutil.Process()
+    while process.memory_info().rss <= cap_bytes:
+        time.sleep(0.1)
+    process.kill()
+
+
 def _init_worker(cap_bytes: int) -> None:
     """Cap the process's data size so a runaway SVG fails here, not on the machine."""
 
-    if cap_bytes > 0:
+    if cap_bytes > 0 and sys.platform == "darwin":
+        threading.Thread(target=_watch_resident_memory, args=(cap_bytes,), daemon=True).start()
+    elif cap_bytes > 0:
         resource.setrlimit(resource.RLIMIT_DATA, (cap_bytes, cap_bytes))
     try:
         import pyvips

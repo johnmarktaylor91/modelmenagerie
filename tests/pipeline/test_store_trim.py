@@ -277,9 +277,9 @@ def test_stage_assets_reads_packed_blobs_and_reports_offloaded_ones(world: World
     export = world.tmp / "export"
     export.mkdir()
     (export / "assets.tsv").write_text("key\tsha256\tbytes\n"
-                                       f"cur\t{shas['cur']}\t1\nold-svg\t{shas['old_svg']}\t1\n")
+                                       f"cur.tlspec\t{shas['cur']}\t1\nold.svg\t{shas['old_svg']}\t1\n")
     missing = publish.stage_assets(export, store=world.store, dest=world.tmp / "site")
-    assert missing == ["old-svg"] and tree_sha256(world.tmp / "site" / "cur") == shas["cur"]
+    assert missing == ["old.svg"] and tree_sha256(world.tmp / "site" / "cur.tlspec") == shas["cur"]
 
 
 def test_box_restore_groups_offloaded_blobs_by_snapshot(world: World, tmp_path: Path) -> None:
