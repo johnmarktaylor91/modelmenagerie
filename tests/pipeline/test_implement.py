@@ -360,6 +360,33 @@ def test_a_lane_leaves_a_validated_member_and_its_adapter_alone(
         implement.done(edited, data=data, rewrite_family=True)
 
 
+def test_only_a_fabrication_review_releases_a_validated_recipe_to_a_new_one(
+        data: DataLayout, tmp_path: Path, served: list, events: list) -> None:
+    """The five mmseg and DINO-head pages of 5 Dec: a re-recipe never replaces a validated recipe
+    the reviews did not rate fabrication (a minor or faithful verdict keeps it), while a
+    fabrication verdict on that recipe releases it to the repair round."""
+
+    from menagerie.pipeline.records import LedgerRow
+
+    recipe = _draft_files(tmp_path / "lane")
+    implement.try_("m9001", recipe=recipe, data=data)
+    assert implement.done(recipe, data=data) == []
+    _traced(data, "m9001")
+    rev = read_json(ModelRecord, data.model("m9001")).recipe.rev
+
+    def review(verdict: str, at: str) -> None:
+        ledger.append([LedgerRow(id="m9001", stage="review", at=at, host="hub", env="none",
+                                 recipe_rev=rev, outcome="pass", reviewer="model-design-review",
+                                 verdict=verdict)], data=data)
+
+    review("minor", "2026-10-21T09:00:00Z")
+    assert list(implement.settled(["m9001"], data)) == ["m9001"]
+    with pytest.raises(RecordError, match="m9001 is validated"):
+        implement.try_("m9001", recipe=recipe, data=data)
+    review("fabrication", "2026-10-21T10:00:00Z")
+    assert implement.settled(["m9001"], data) == {}
+
+
 def test_a_substitute_recipe_that_traced_is_not_settled(data: DataLayout, tmp_path: Path,
                                                         served: list, events: list) -> None:
     """m1778 (f-minkowski-res16unet34c): a dense stand-in passed its trace, so the lane was told

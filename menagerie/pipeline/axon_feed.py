@@ -436,6 +436,8 @@ def step(feed: Feed) -> dict[str, Any]:
 
     out: dict[str, Any] = {}
     queued = feed.ops.queue()
+    if not queued and not feed.state.get("active") and (lost := _finished_unseen(feed)):
+        feed.state["active"] = {"batch": lost, "job": None, "adopted": feed.clock()}
     active = feed.state.get("active")
     running = next((s for j, _, s in queued if active and j == active.get("job")), None)
     if running:
@@ -456,6 +458,27 @@ def step(feed: Feed) -> dict[str, Any]:
         except QueueCapHeld as cap:
             out["held"] = str(cap)
     return out
+
+
+ADOPT_DAYS = 2.0  # a feeder batch older than this and absent from the history is not picked up
+
+
+def _finished_unseen(feed: Feed) -> str | None:
+    """A feeder batch (``feeder`` file, ``batch.json``) that is in no history entry and not in the
+    queue: its job ran and ended between two passes (a hand-submitted batch can end in minutes),
+    so no pass ever saw it queued. Collect it like any other."""
+
+    seen = {h.get("batch") for h in feed.state.get("history") or []}
+    root, now = _batches_root(), time.time()
+    if not root.is_dir():
+        return None
+    for batch in sorted(root.iterdir()):
+        mark = batch / "feeder"
+        if batch.name in seen or not (batch / "batch.json").is_file() or not mark.is_file():
+            continue
+        if now - mark.stat().st_mtime < ADOPT_DAYS * 86400:
+            return batch.name
+    return None
 
 
 def _adopt(feed: Feed, queued: Sequence[tuple[str, str, str]]) -> str:
@@ -551,7 +574,7 @@ def _collect(feed: Feed, active: Mapping[str, Any]) -> dict[str, Any]:
     typed = _unfinished(feed, meta, table, g_rows=active.get("g_rows") or ())
     if passed:
         feed.state.setdefault("renders", []).append({"batch": batch.name, "ids": passed})
-    times = feed.ops.times(active["job"])
+    times = feed.ops.times(active["job"]) if active.get("job") else {}
     _history(feed.state, {"batch": batch.name, "kind": meta["kind"], "rows": len(meta["ids"]),
                           "passed": len(passed), "unfinished": typed, "done": summary["done"],
                           **times, "collected": feed.clock()})

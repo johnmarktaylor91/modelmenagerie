@@ -365,3 +365,12 @@ def test_a_g_row_the_cluster_twice_does_not_finish_goes_back_to_g_untyped(
     assert out["collected"]["unfinished"] == {"back": [], "typed": []}
     assert feed.state["to_g"] == ["m7"] and feed.typed == []  # type: ignore[attr-defined]
     assert "m7" not in feed.state["active"]["ids"]  # the next batch leaves it to G
+
+
+def test_a_feeder_batch_that_ended_before_any_pass_saw_it_queued_is_collected(feed: Feed) -> None:
+    batch = feed.ops.batch("reviewed", ["m1"], feed.data)
+    (batch / "feeder").write_text("x")
+    out = axon_feed.step(feed)
+    assert out["collected"]["batch"] == batch.name
+    assert [h["batch"] for h in feed.state["history"]] == [batch.name]
+    assert "collected" not in axon_feed.step(feed)  # in the history now: not collected twice
